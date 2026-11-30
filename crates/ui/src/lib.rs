@@ -332,6 +332,14 @@ enum Message {
     Edit(text_editor::Action),
     /// A key the editors handle themselves: formatting, lists, lines, pairs.
     EditOp(EditOp),
+    /// Ctrl+V in an editor: links copied from an email or a web page paste as
+    /// Markdown links, other text as it is, and a picture as an attachment.
+    Paste,
+    /// The clipboard's text with the links from its HTML written in, or
+    /// `None` when it has none and the plain text pastes as it is.
+    PasteLinks(Option<String>),
+    /// The clipboard's plain text, for a paste without links.
+    PasteText(Option<String>),
     /// Ctrl+V in an editor: a picture on the clipboard becomes an attachment.
     PasteImage,
     /// A file dropped on the window.
@@ -609,13 +617,14 @@ const BUILT_IN: [(&str, Command); 28] = [
 const ZOOM: [f32; 9] = [0.8, 0.9, 1.0, 1.1, 1.25, 1.4, 1.6, 1.8, 2.0];
 
 /// Shortcuts the text editor and text fields keep for themselves.
-const EDITING: [(&str, &str); 12] = [
+const EDITING: [(&str, &str); 13] = [
     ("Ctrl+Z", "undoes the last change to the note"),
     ("Ctrl+Y", "redoes what was undone"),
     ("Ctrl+Shift+Z", "redoes what was undone"),
     ("Ctrl+A", "selects all text"),
     ("Ctrl+C", "copies"),
-    ("Ctrl+V", "pastes, a picture as an attachment"),
+    ("Ctrl+V", "pastes, links from an email or web page as Markdown links and a picture as an attachment"),
+    ("Ctrl+Shift+V", "pastes plain text, without links"),
     ("Ctrl+X", "cuts"),
     ("Ctrl+B", "makes the selection bold, or plain again"),
     ("Ctrl+I", "makes the selection italic, or plain again"),
@@ -2414,6 +2423,17 @@ impl App {
                 }
             }
             Message::EditOp(op) => return self.edit_op(op),
+            Message::Paste => {
+                return Task::perform(
+                    async { tokio::task::spawn_blocking(clipboard_links).await.ok().flatten() },
+                    Message::PasteLinks,
+                );
+            }
+            Message::PasteLinks(Some(text)) | Message::PasteText(Some(text)) if !text.is_empty() => {
+                return self.handle(Message::Edit(text_editor::Action::Edit(Edit::Paste(Arc::new(text)))));
+            }
+            Message::PasteLinks(_) => return iced::clipboard::read().map(Message::PasteText),
+            Message::PasteText(_) => return self.paste_image(),
             Message::PasteImage => return self.paste_image(),
             Message::FileDropped(file) => return self.drop_file(file),
             Message::Attached { tab, result } => return self.on_attached(tab, result),
@@ -5881,8 +5901,13 @@ impl App {
                 if m.alt() && !m.command() && matches!(press.key.as_ref(), Key::Named(Named::ArrowLeft | Named::ArrowRight)) {
                     return None;
                 }
-                // Text pastes as always; a picture, if that is all there is, follows.
+                // Links from an email or a web page paste as Markdown links;
+                // Ctrl+Shift+V pastes the plain text alone, as browsers do. A
+                // picture, if that is all there is, follows either.
                 if m.command() && !m.alt() && press.key.to_latin(press.physical_key) == Some('v') {
+                    if !m.shift() {
+                        return Some(Binding::Custom(Message::Paste));
+                    }
                     return Some(Binding::Sequence(vec![Binding::Paste, Binding::Custom(Message::PasteImage)]));
                 }
             }
@@ -6738,6 +6763,16 @@ fn clipboard_picture() -> Result<Option<Vec<u8>>, String> {
     let mut png = Vec::new();
     rgba.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
     Ok(Some(png))
+}
+
+/// The clipboard's plain text with the links from its HTML version written
+/// in as Markdown links, or `None` when it has no HTML or no link in it could
+/// be placed, and iced's own read of the plain text pastes instead.
+fn clipboard_links() -> Option<String> {
+    let mut clipboard = arboard::Clipboard::new().ok()?;
+    let html = clipboard.get().html().ok()?;
+    let plain = clipboard.get_text().ok()?;
+    sage_editor::paste::with_links(&plain, &html)
 }
 
 fn line_count(text: &str) -> usize {

@@ -14,6 +14,7 @@ pub mod log;
 pub mod merge;
 pub mod new_task;
 pub mod obsidian;
+pub mod paste;
 pub mod properties;
 pub mod quick_add;
 pub mod recur;
