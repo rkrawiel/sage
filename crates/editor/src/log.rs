@@ -7,7 +7,7 @@
 //! heading of a project note; the same line anywhere else in the vault that
 //! links to a project reaches its timeline too.
 
-use crate::save_guarded;
+use crate::write_note;
 use chrono::NaiveDate;
 use regex::Regex;
 use sage_watcher::Backend;
@@ -93,25 +93,22 @@ pub fn waiting_days(line: &str, today: &str) -> Option<i64> {
 /// Line `line` of the note at `rel` with `new`, if it still reads `raw`.
 /// Returns the note's new text. Its line ending is kept.
 pub fn rewrite_line(vault: &Path, rel: &str, line: usize, raw: &str, new: &str, backend: Backend) -> Result<String, String> {
-    let abs = vault.join(rel);
-    let text = std::fs::read_to_string(&abs).map_err(|e| format!("{rel}: {e}"))?;
-    let mut out = String::with_capacity(text.len() + new.len());
-    let mut found = false;
-    for (i, piece) in text.split_inclusive('\n').enumerate() {
-        let content = piece.trim_end_matches(['\n', '\r']);
-        if i == line && content == raw {
-            found = true;
-            out.push_str(new);
-            out.push_str(&piece[content.len()..]);
-        } else {
-            out.push_str(piece);
+    write_note(&vault.join(rel), false, backend, |text| {
+        let mut out = String::with_capacity(text.len() + new.len());
+        let mut found = false;
+        for (i, piece) in text.split_inclusive('\n').enumerate() {
+            let content = piece.trim_end_matches(['\n', '\r']);
+            if i == line && content == raw {
+                found = true;
+                out.push_str(new);
+                out.push_str(&piece[content.len()..]);
+            } else {
+                out.push_str(piece);
+            }
         }
-    }
-    if !found {
-        return Err(format!("{rel} changed: the line is not there any more"));
-    }
-    save_guarded(&abs, &text, &out, backend).map_err(|e| format!("{rel}: {e}"))?;
-    Ok(out)
+        if found { Ok(out) } else { Err("changed: the line is not there any more".to_owned()) }
+    })
+    .map_err(|e| format!("{rel}: {e}"))
 }
 
 /// The lines of a note nobody has dealt with yet: text that is not a task,

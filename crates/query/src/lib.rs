@@ -6,6 +6,7 @@
 
 pub mod documents;
 pub mod dsl;
+pub mod notes;
 mod sql;
 mod view;
 

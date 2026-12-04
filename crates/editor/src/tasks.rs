@@ -6,7 +6,7 @@
 //! merged with the note as it is now, so an edit elsewhere in the note does
 //! not block it.
 
-use crate::{merge, recur, save_guarded};
+use crate::{merge, recur, write_note};
 use sage_core::{FmValue, LineEdit, TaskStatus};
 use sage_watcher::Backend;
 use chrono::NaiveDate;
@@ -60,14 +60,16 @@ pub fn checked_links(old: &str, new: &str) -> Vec<String> {
 /// `done` or `cancelled` already or the note has no frontmatter. Returns
 /// whether the note was changed.
 pub fn close_document(path: &Path, backend: Backend) -> Result<bool, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let status = status_of(&text);
-    if matches!(status.as_deref(), Some("done" | "cancelled")) {
-        return Ok(false);
-    }
-    let Some(updated) = with_status(&text, TaskStatus::Done.slug()) else { return Ok(false) };
-    save_guarded(path, &text, &updated, backend).map_err(|e| e.to_string())?;
-    Ok(true)
+    let mut closed = false;
+    write_note(path, false, backend, |text| {
+        if matches!(status_of(text).as_deref(), Some("done" | "cancelled")) {
+            return Ok(text.to_owned());
+        }
+        let updated = with_status(text, TaskStatus::Done.slug());
+        closed = updated.is_some();
+        Ok(updated.unwrap_or_else(|| text.to_owned()))
+    })?;
+    Ok(closed)
 }
 
 /// Toggles the task on `line` of the note at `path`, but only if that line still
@@ -100,22 +102,20 @@ fn rewrite(
     backend: Backend,
     change: impl FnOnce(&str) -> Option<Vec<String>>,
 ) -> Result<String, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let lines = change(raw).ok_or("that line is not a task")?;
     let edit = |src: &str| {
         let ending = if src.contains("\r\n") { "\r\n" } else { "\n" };
         let edit = LineEdit { line, col: 0, len: raw.len() as u32, text: lines.join(ending) };
         sage_core::edit_lines(src, &[edit]).ok_or("the task line could not be edited")
     };
-    let updated = if sage_core::line_at(&text, line) == Some(raw) {
-        edit(&text)?
-    } else {
+    write_note(path, false, backend, |text| {
+        if sage_core::line_at(text, line) == Some(raw) {
+            return Ok(edit(text)?);
+        }
         let stale = "the note changed since it was indexed, try again in a moment";
         let base = base.filter(|b| sage_core::line_at(b, line) == Some(raw)).ok_or(stale)?;
-        merge::rebase(base, &edit(base)?, &text).ok_or("the task line itself changed since it was indexed")?
-    };
-    save_guarded(path, &text, &updated, backend).map_err(|e| e.to_string())?;
-    Ok(updated)
+        Ok(merge::rebase(base, &edit(base)?, text).ok_or("the task line itself changed since it was indexed")?)
+    })
 }
 
 /// The `status` of a note as the index reads it into `v_documents`: the
@@ -204,17 +204,15 @@ pub fn set_status(
     base: Option<&str>,
     backend: Backend,
 ) -> Result<String, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let edit = |src: &str| with_status(src, status).ok_or("the note has no frontmatter");
-    let updated = if status_of(&text).as_deref() == expected {
-        edit(&text)?
-    } else {
+    write_note(path, false, backend, |text| {
+        if status_of(text).as_deref() == expected {
+            return Ok(edit(text)?);
+        }
         let stale = "the note changed since it was indexed, try again in a moment";
         let base = base.filter(|b| status_of(b).as_deref() == expected).ok_or(stale)?;
-        merge::rebase(base, &edit(base)?, &text).ok_or("the status itself changed since it was indexed")?
-    };
-    save_guarded(path, &text, &updated, backend).map_err(|e| e.to_string())?;
-    Ok(updated)
+        Ok(merge::rebase(base, &edit(base)?, text).ok_or("the status itself changed since it was indexed")?)
+    })
 }
 
 #[cfg(test)]

@@ -9,6 +9,8 @@ use regex::{Captures, Regex};
 use std::path::Path;
 use std::sync::LazyLock;
 
+use crate::edit::{self, Change, Pos};
+
 /// The settings of Obsidian's Templates plugin.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -131,6 +133,38 @@ fn key_blocks(yaml: &str) -> Vec<(Option<String>, String)> {
     out
 }
 
+/// The change that inserts expanded template `text` into a note's `lines`:
+/// its body at the cursor (never into the frontmatter), its properties merged
+/// into the note's frontmatter, after a byte-order mark if there is one. One
+/// change, so it is one undo step.
+pub fn insert(lines: &[String], anchor: Pos, head: Pos, text: &str) -> Option<Change> {
+    let (properties, body, _) = sage_core::split_frontmatter(text);
+    let body = edit::insert_body(lines, anchor, head, body);
+    let mut cursor = body.head;
+    let mut new = body.apply_to(lines);
+    if let Some(properties) = properties {
+        let note = new.join("\n");
+        let (current, _, old_lines) = sage_core::split_frontmatter(&note);
+        let merged = merge_properties(current, properties);
+        let bom = note.starts_with('\u{feff}');
+        let mut block = vec![if bom { "\u{feff}---" } else { "---" }.to_owned()];
+        block.extend(merged.lines().map(str::to_owned));
+        block.push("---".to_owned());
+        let mut rest = new.split_off(old_lines as usize);
+        if old_lines == 0 && bom {
+            // The mark moves up to the new opening fence, and the cursor's column with it.
+            rest[0] = rest[0].trim_start_matches('\u{feff}').to_owned();
+            if cursor.line == 0 {
+                cursor.col = cursor.col.saturating_sub('\u{feff}'.len_utf8());
+            }
+        }
+        cursor.line = cursor.line + block.len() - old_lines as usize;
+        block.extend(rest);
+        new = block;
+    }
+    edit::between(lines, &new, cursor)
+}
+
 /// Formats `t` with Moment.js tokens, the format language Obsidian uses.
 /// `[text]` is copied literally, as are characters that are not tokens.
 pub fn moment(format: &str, t: NaiveDateTime) -> String {
@@ -216,6 +250,23 @@ fn field(token: &str, t: NaiveDateTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn note(text: &str) -> Vec<String> {
+        text.split('\n').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn inserting_merges_properties_and_keeps_the_cursor_after_the_body() {
+        let lines = note("---\ntags: [a]\n---\nfirst\nsecond");
+        let c = insert(&lines, Pos::new(4, 0), Pos::new(4, 0), "---\ntags: [b]\nstatus: x\n---\nbody\n").unwrap();
+        assert_eq!(c.apply_to(&lines), note("---\ntags:\n- a\n- b\nstatus: x\n---\nfirst\nbody\nsecond"));
+        assert_eq!(c.head, Pos::new(8, 0));
+        // A note without frontmatter gets one, after its byte-order mark.
+        let lines = note("\u{feff}text");
+        let c = insert(&lines, Pos::new(0, 7), Pos::new(0, 7), "---\nk: v\n---\n!").unwrap();
+        assert_eq!(c.apply_to(&lines), note("\u{feff}---\nk: v\n---\ntext!"));
+        assert_eq!(c.head, Pos::new(3, 5));
+    }
 
     fn at(s: &str) -> NaiveDateTime {
         NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap()

@@ -8,6 +8,7 @@
 
 mod flow;
 mod highlight;
+mod derived;
 mod live;
 mod live_editor;
 mod notify;
@@ -28,11 +29,13 @@ mod views;
 
 use sage_editor::complete;
 use sage_editor::edit::{self, Format, Pos};
-use sage_editor::merge::{Choice, Chunk, Merge};
+use sage_editor::merge::{Choice, Chunk};
 use sage_editor::rename::Rename;
 use sage_editor::chord::{Chord, Key as ChordKey};
 use sage_editor::settings::QuickAdd;
 use sage_editor::template::Config as TemplateConfig;
+use derived::{Derived, Rerun};
+use sage_editor::disk::{self, Disk, Read, Resolve, ResolveSource, Saved, Stamp, AUTOSAVE_AFTER};
 use sage_editor::SaveError;
 use sage_indexer::IndexEvent;
 use sage_watcher::Backend;
@@ -73,15 +76,6 @@ const DIVIDER: f32 = 7.0;
 /// The narrowest the folder tree and the workspace beside it can be dragged.
 const MIN_SIDEBAR: f32 = 140.0;
 const MIN_WORKSPACE: f32 = 360.0;
-/// Quiet time after the last keystroke before a note is saved automatically.
-const AUTOSAVE_AFTER: Duration = Duration::from_millis(1500);
-/// A note that parses faster than this has its preview and outline parsed
-/// again on every key; a longer one waits, as `parse_waits` says.
-const PARSE_FAST: Duration = Duration::from_millis(8);
-/// The pause in typing a long note's preview and outline wait for...
-const PARSE_SETTLE: Duration = Duration::from_millis(250);
-/// ...but never for longer than this after they were last parsed.
-const PARSE_STALE: Duration = Duration::from_millis(750);
 /// How long a notice stays in the status bar before index progress replaces it.
 const NOTICE_FOR: Duration = Duration::from_secs(8);
 /// How often open notes are checked for changes on a polled vault.
@@ -91,9 +85,6 @@ const HISTORY: usize = 100;
 const RECENT: usize = 20;
 /// The widest the note is in focus mode.
 const FOCUS_WIDTH: f32 = 820.0;
-/// Every autosave changes the index: the active note's views run again for
-/// that at most this often, however fast the changes come.
-const PREVIEWS_EVERY: Duration = Duration::from_millis(300);
 /// How many renames Undo last rename can still revert. Each keeps the text
 /// of every note it rewrote, before and after.
 const RENAMES: usize = 10;
@@ -271,8 +262,6 @@ enum Message {
     SetTheme(settings::ThemeChoice),
     /// A Quick Add note made: its path, and whether it was new; and whether to open it.
     QuickNoteDone { result: Result<(String, bool), String>, open: bool },
-    /// Text captured into a note: its path and new text.
-    Captured { path: String, result: Result<String, String> },
     /// A note written by a workflow: its path and new text, what to tell the
     /// user, and a note to open afterwards.
     Written { path: String, result: Result<String, String>, done: String, open: Option<String> },
@@ -808,17 +797,11 @@ struct App {
     /// Esc already closed the completion popup; the same key press reaches the
     /// global shortcut listener afterwards and must not close the find bar too.
     escape_used: bool,
-    /// Suggestions under a field of the properties widget.
-    prop_complete: Option<PropCompletion>,
+    /// What is being edited in the properties widget.
+    props: PropertyEdit,
     /// The table cell being typed in, as typed, so spaces at its ends survive until the field is left.
     table_draft: Option<tables::Draft>,
-    /// The name being typed for a new property.
-    new_property: Option<(sage_editor::properties::PropType, String)>,
-    /// The property whose list of types is open.
-    type_menu: Option<usize>,
     chip_hover: Option<(usize, usize)>,
-    /// The note and entry whose pills are being edited; the rest show as pills.
-    editing_prop: Option<(String, usize)>,
     find: Option<Find>,
     /// The vault-wide task list, shown in place of the note while open.
     tasks: Option<TaskList>,
@@ -950,31 +933,12 @@ impl std::fmt::Debug for IndexerLink {
     }
 }
 
-/// A file's modification time in nanoseconds and its size: what changes when
-/// something else writes it.
-type Stamp = (i64, u64);
-
 /// A rename asked for: a note, or a folder with everything in it.
 #[derive(Debug, Clone)]
 struct Move {
     from: String,
     to: String,
     folder: bool,
-}
-
-/// A merge waiting for the user's choices, shown in place of the editor.
-struct Resolve {
-    source: ResolveSource,
-    merge: Merge,
-    /// One per conflict, `None` until chosen.
-    choices: Vec<Option<Choice>>,
-}
-
-enum ResolveSource {
-    /// The note changed on disk under unsaved edits. Its new text becomes the base.
-    Disk { theirs: String },
-    /// A OneDrive conflict copy, moved to .trash once merged in.
-    Copy { path: String },
 }
 
 pub(crate) struct FileRow {
@@ -994,21 +958,12 @@ struct Tab {
     path: String,
     title: String,
     content: text_editor::Content,
-    /// False until the first read finishes; the tab shows a placeholder.
-    loaded: bool,
-    /// The file's text as last read from or written to disk. Saves are refused
-    /// when the disk no longer matches it, and step 5 uses it as the merge base.
-    base: String,
-    dirty: bool,
-    /// The disk changed under unsaved edits. Autosave stops until resolved.
-    conflict: bool,
-    saving: bool,
-    /// Incremented on every edit; tells a finished save whether newer edits exist.
-    edit_seq: u64,
+    /// The note's file: loaded, saved, merged, in conflict. Not loaded until
+    /// the first read finishes; the tab shows a placeholder.
+    disk: Disk,
     /// Names the text in `content`, new whenever it changes, read from disk
     /// or edited; live preview lays out again only when it differs.
     revision: u64,
-    last_edit: Instant,
     /// The parsed note, rebuilt on edit instead of on every frame.
     preview: Vec<sage_markdown::Block>,
     /// The blocks live preview draws rendered, rebuilt with `preview`.
@@ -1026,20 +981,10 @@ struct Tab {
     /// Results of the note's `tasks` blocks, by block source, cleared whenever
     /// the index changes.
     task_lists: HashMap<String, Result<sage_query::documents::TaskList, String>>,
-    /// The preview changed; views, embeds and documents have to catch up.
-    /// Only the active tab catches up; the others wait until they are shown.
-    stale: bool,
-    /// The text changed since `preview`, `islands` and `outline` were each
-    /// parsed from it; see `Tab::catch_up`.
-    unparsed: bool,
-    islands_stale: bool,
-    outline_stale: bool,
-    /// How long the preview's last parse took, and when it was.
-    parse_cost: Duration,
-    parsed_at: Instant,
-    /// The index changed; backlinks and outgoing links have to be read again,
-    /// once the tab is shown.
-    links_stale: bool,
+    /// Which of the preview, islands, outline, counts, views and links are
+    /// behind the text or the index. Only the active tab catches up; the
+    /// others wait until they are shown.
+    derived: Derived,
     backlinks: Vec<(String, String)>,
     /// Open `#followup` tasks elsewhere in the vault that link to this note.
     followups: Vec<tasks::TaskRow>,
@@ -1048,23 +993,13 @@ struct Tab {
     outgoing: Vec<Outgoing>,
     /// Where the cursor goes once the first read finishes.
     jump: Option<Jump>,
-    /// What the last stat of the file saw (polled vaults).
-    disk_stamp: Option<Stamp>,
-    /// The disk changed while a save was under way; look again once it is done.
-    reread: bool,
-    merge: Option<Resolve>,
     /// OneDrive conflict copies of this note.
     copies: Vec<String>,
     /// The note's headings for the outline: level, text and line.
     outline: Vec<(u8, String, usize)>,
-    /// Words and characters in the note, for the status bar, and the
-    /// `revision` they were counted for. Counted again once typing pauses
-    /// (`catch_up`), not on every key.
+    /// Words and characters in the note, for the status bar. Counted again
+    /// once typing pauses (`catch_up`), not on every key.
     counts: (usize, usize),
-    counted: u64,
-    /// The index changed; views, task lists and documents run again once the
-    /// tab is shown, at most every `PREVIEWS_EVERY`.
-    index_stale: bool,
     /// The last timeline read asked for, by `unique` number; an older one
     /// that comes back later is dropped.
     timeline_asked: u64,
@@ -1081,40 +1016,23 @@ impl Tab {
             path,
             title,
             content: text_editor::Content::new(),
-            loaded: false,
-            base: String::new(),
-            dirty: false,
-            conflict: false,
-            saving: false,
-            edit_seq: 0,
+            disk: Disk::new(Instant::now()),
             revision: live_editor::next_revision(),
-            last_edit: Instant::now(),
             preview: Vec::new(),
             islands: Vec::new(),
             views: HashMap::new(),
             embeds: HashMap::new(),
             docs: HashMap::new(),
             task_lists: HashMap::new(),
-            stale: false,
-            unparsed: false,
-            islands_stale: false,
-            outline_stale: false,
-            parse_cost: Duration::ZERO,
-            parsed_at: Instant::now(),
-            links_stale: false,
+            derived: Derived::new(Instant::now()),
             backlinks: Vec::new(),
             followups: Vec::new(),
             timeline: Vec::new(),
             outgoing: Vec::new(),
             jump: None,
-            disk_stamp: None,
-            reread: false,
-            merge: None,
             copies: Vec::new(),
             outline: Vec::new(),
             counts: (0, 0),
-            counted: 0,
-            index_stale: false,
             timeline_asked: 0,
             history: sage_editor::undo::History::default(),
             tasks: false,
@@ -1158,126 +1076,82 @@ impl Tab {
         true
     }
 
-    /// Takes a merge's result into the editor, keeping the cursor on the same
-    /// text. `base` is the text on disk now; the tab stays dirty while the
-    /// merged text differs from it, so autosave writes the merge.
-    fn take_merge(&mut self, merge: &Merge, choices: &[Choice], base: String) {
+    /// Shows a merge's result, from [`Disk`], keeping the cursor on the same text.
+    fn show_merge(&mut self, take: &disk::Take) {
         let cursor = self.content.cursor().position;
-        let line = merge.ours_line(cursor.line, choices);
-        let merged = merge.resolve(choices);
-        let dirty = merged != base;
-        self.set_text(merged);
-        self.base = base;
-        self.merge = None;
-        if dirty {
-            self.dirty = true;
-            self.edit_seq += 1;
-            // Saved on the next autosave tick rather than after a quiet period.
-            self.last_edit = Instant::now().checked_sub(AUTOSAVE_AFTER).unwrap_or_else(Instant::now);
-        }
+        let line = take.merge.ours_line(cursor.line, &take.choices);
+        self.show_text(take.text.clone());
         self.put_cursor(line, cursor.column);
     }
 
-    fn set_text(&mut self, text: String) {
-        // Text from disk or a merge: earlier steps no longer apply to it.
+    /// Puts `text` in the editor in place of what it held: text from disk or
+    /// a merge, so earlier undo steps no longer apply to it.
+    fn show_text(&mut self, text: String) {
         self.history.clear();
         self.content = text_editor::Content::with_text(&text);
         self.revision = live_editor::next_revision();
         let started = Instant::now();
         self.preview = sage_markdown::parse(&text);
-        (self.parse_cost, self.parsed_at) = (started.elapsed(), Instant::now());
+        self.derived.text_shown(self.revision, started.elapsed(), Instant::now());
         self.islands = live::islands(&text, std::mem::take(&mut self.islands));
         self.outline = outline(&text);
         self.counts = counts(&text);
-        self.counted = self.revision;
-        self.stale = true;
-        self.unparsed = false;
-        self.islands_stale = false;
-        self.outline_stale = false;
-        self.base = text;
-        self.loaded = true;
-        self.dirty = false;
-        self.conflict = false;
     }
 
     fn mark_edited(&mut self) {
-        self.dirty = true;
-        self.edit_seq += 1;
+        self.disk.edited(Instant::now());
         self.revision = live_editor::next_revision();
-        self.last_edit = Instant::now();
-        self.unparsed = true;
-        self.islands_stale = true;
-        self.outline_stale = true;
+        self.derived.edited();
     }
 
-    /// Parses the text again for what is on screen: the preview when a pane
-    /// or live preview's blocks show it, the islands in live preview, the
-    /// outline when its panel is open. Typing in the source pane of a long
-    /// note would otherwise parse it three times on every key, about 30 ms
-    /// at 200 KB.
-    ///
-    /// Islands say which lines live preview draws as blocks, so they follow
-    /// the text at once. The preview and outline of a note that is slow to
-    /// parse wait while typing goes on (`parse_waits`). Returns whether
-    /// something is still waiting.
-    ///
-    /// The words and characters in the status bar are counted once typing
-    /// pauses, in any note: counting is a pass over the whole text, copied
-    /// out of the editor for it, which is not worth doing on every key. They
+    /// Parses the text again for what is on screen, as `Derived::plan` says:
+    /// typing in the source pane of a long note would otherwise parse it
+    /// three times on every key, about 30 ms at 200 KB. Returns whether a
+    /// parse is still waiting for typing to pause. The words and characters
     /// need no clock of their own: an edit leaves the note unsaved, and the
     /// autosave tick comes by twice a second until it is saved.
-    fn catch_up(&mut self, preview: bool, live: bool, outline_open: bool) -> bool {
-        let islands = live && self.islands_stale;
-        let waits = parse_waits(self.parse_cost, self.last_edit.elapsed(), self.parsed_at.elapsed());
-        let preview = preview && self.unparsed;
-        let outline_open = outline_open && self.outline_stale;
-        let uncounted = self.loaded && self.counted != self.revision;
-        let count = uncounted && self.last_edit.elapsed() >= PARSE_SETTLE;
-        let parse = !waits && (preview || outline_open);
-        let waiting = waits && (preview || outline_open);
-        if !islands && !parse && !count {
-            return waiting;
+    fn catch_up(&mut self, shown: derived::Shown) -> bool {
+        let now = Instant::now();
+        let work = self.derived.plan(shown, self.disk.loaded(), self.revision, now.duration_since(self.disk.last_edit()), now);
+        if !work.any() {
+            return work.waiting;
         }
         // One copy of the text for everything that needs it.
         let text = self.content.text();
-        if islands {
+        if work.islands {
             self.islands = live::islands(&text, std::mem::take(&mut self.islands));
-            self.islands_stale = false;
         }
-        if count {
+        if work.count {
             self.counts = counts(&text);
-            self.counted = self.revision;
         }
-        if !parse {
-            return waiting;
-        }
-        if preview {
+        let mut cost = Duration::ZERO;
+        if work.preview {
             let started = Instant::now();
             self.preview = sage_markdown::parse(&text);
-            (self.parse_cost, self.parsed_at) = (started.elapsed(), Instant::now());
-            self.unparsed = false;
-            self.stale = true;
+            cost = started.elapsed();
         }
-        if outline_open {
+        if work.outline {
             self.outline = outline(&text);
-            self.outline_stale = false;
         }
-        waiting
+        self.derived.done(&work, self.revision, cost, Instant::now());
+        work.waiting
     }
 
-    /// Replaces one line of the text in the editor, leaving the cursor where it
-    /// was, as an edit that autosave then writes.
-    fn replace_line(&mut self, line: usize, text: &str) {
-        let Some(old) = self.content.line(line).map(|l| l.text.len()) else { return };
-        self.checkpoint(sage_editor::undo::Kind::Other);
-        let cursor = self.content.cursor().position;
-        self.content.move_to(Cursor {
-            position: Position { line, column: old },
-            selection: Some(Position { line, column: 0 }),
-        });
-        self.content.perform(text_editor::Action::Edit(Edit::Paste(Arc::new(text.to_owned()))));
-        self.put_cursor(cursor.line, cursor.column);
-        self.mark_edited();
+    /// Replaces one line of the text in the editor with `new`, any number of
+    /// lines, keeping the cursor on its text, as an edit that autosave then writes.
+    fn replace_line(&mut self, line: usize, new: &[String]) {
+        let lines = self.lines();
+        if line >= lines.len() {
+            return;
+        }
+        let change = edit::replace_lines(&lines, line..line + 1, new, self.selection().1);
+        self.apply(change, sage_editor::undo::Kind::Other);
+    }
+
+    /// Every line of the text, without line endings. For edits the user asks
+    /// for, not for every frame or key.
+    fn lines(&self) -> Vec<String> {
+        (0..self.content.line_count()).filter_map(|i| self.content.line(i).map(|l| l.text.into_owned())).collect()
     }
 
     /// The frontmatter's own lines, between the `---` fences, with the line
@@ -1291,80 +1165,33 @@ impl Tab {
         sage_editor::properties::parse(&self.frontmatter_lines()?).into_iter().nth(index)
     }
 
-    /// Appends an empty property called `key` to the frontmatter, as a list
-    /// for the names that hold lists. Gives its index, or `None` when the
-    /// name is unusable or taken, or the note has no frontmatter.
+    /// Appends an empty property called `key` to the frontmatter. Gives its
+    /// index, or `None` when the name is unusable or taken, or the note has
+    /// no frontmatter.
     fn add_property(&mut self, key: &str) -> Option<usize> {
-        use sage_editor::properties::{parse, write, Value};
-        if key.is_empty() || key.contains([':', '#', '[', ']', '"', '\'']) {
-            return None;
-        }
-        let inner = self.frontmatter_lines()?;
-        let entries = parse(&inner);
-        if entries.iter().any(|e| e.key.eq_ignore_ascii_case(key)) {
-            return None;
-        }
-        let value = if matches!(key.to_lowercase().as_str(), "tags" | "aliases" | "cssclasses") || is_link_property(key) {
-            Value::List { items: vec![String::new()], block: false }
-        } else {
-            Value::Text { text: String::new(), quote: None }
-        };
-        let fence = inner.len() + 1;
-        let text = self.with_ending(&format!("{}\n", write(key, &value).join("\n")));
-        self.checkpoint(sage_editor::undo::Kind::Other);
-        let cursor = self.content.cursor().position;
-        self.content.move_to(Cursor { position: Position { line: fence, column: 0 }, selection: None });
-        self.content.perform(text_editor::Action::Edit(Edit::Paste(Arc::new(text))));
-        let line = if cursor.line >= fence { cursor.line + 1 } else { cursor.line };
-        self.put_cursor(line, cursor.column);
-        self.mark_edited();
-        Some(entries.len())
+        let (change, index) = sage_editor::properties::add_entry(&self.lines(), key, self.selection().1)?;
+        self.apply(change, sage_editor::undo::Kind::Other);
+        Some(index)
     }
 
     /// Removes entry `index` from the frontmatter, all its lines, as one edit.
     fn remove_property(&mut self, index: usize) {
-        let Some(inner) = self.frontmatter_lines() else { return };
-        let Some(entry) = sage_editor::properties::parse(&inner).into_iter().nth(index) else { return };
-        // Within the note, past the opening fence; the closing fence always follows.
-        let (first, after) = (entry.lines.start + 1, entry.lines.end + 1);
-        self.checkpoint(sage_editor::undo::Kind::Other);
-        let cursor = self.content.cursor().position;
-        self.content.move_to(Cursor {
-            position: Position { line: after, column: 0 },
-            selection: Some(Position { line: first, column: 0 }),
-        });
-        self.content.perform(text_editor::Action::Edit(Edit::Delete));
-        let gone = after - first;
-        let line = if cursor.line >= after { cursor.line - gone } else if cursor.line >= first { first } else { cursor.line };
-        self.put_cursor(line, if cursor.line >= after { cursor.column } else { 0 });
-        self.mark_edited();
+        if let Some(change) = sage_editor::properties::remove_entry(&self.lines(), index, self.selection().1) {
+            self.apply(change, sage_editor::undo::Kind::Other);
+        }
     }
 
     /// Sets entry `index` of the frontmatter from the properties widget as
     /// an edit that autosave then writes, leaving the cursor on its text.
     fn set_property(&mut self, index: usize, value: &sage_editor::properties::Value) {
-        let Some(inner) = self.frontmatter_lines() else { return };
-        let Some((range, new)) = sage_editor::properties::set(&inner, index, value) else { return };
-        // Within the note, past the opening fence.
-        let (first, last) = (range.start + 1, range.end);
-        let Some(end) = self.content.line(last).map(|l| l.text.len()) else { return };
-        let delta = new.len() as isize - range.len() as isize;
-        self.checkpoint(sage_editor::undo::Kind::Typing);
-        let cursor = self.content.cursor().position;
-        self.content.move_to(Cursor {
-            position: Position { line: last, column: end },
-            selection: Some(Position { line: first, column: 0 }),
-        });
-        let text = self.with_ending(&new.join("\n"));
-        self.content.perform(text_editor::Action::Edit(Edit::Paste(Arc::new(text))));
-        let line = if cursor.line > last { (cursor.line as isize + delta).max(0) as usize } else { cursor.line };
-        self.put_cursor(line, cursor.column);
-        self.mark_edited();
+        if let Some(change) = sage_editor::properties::set_entry(&self.lines(), index, value, self.selection().1) {
+            self.apply(change, sage_editor::undo::Kind::Typing);
+        }
     }
 
     /// The note's line ending, as the file on disk has it.
     fn ending(&self) -> &'static str {
-        if self.base.contains("\r\n") { "\r\n" } else { "\n" }
+        if self.disk.base().contains("\r\n") { "\r\n" } else { "\n" }
     }
 
     /// `text` with the note's line endings. The editor keeps each line's own
@@ -1373,18 +1200,11 @@ impl Tab {
         with_ending(text, self.ending())
     }
 
-    /// Pastes `text` at the cursor as an undo step of its own, in the note's
-    /// line endings and never into the frontmatter: a cursor there goes to
-    /// the first line after it.
+    /// Pastes `text` at the cursor as an undo step of its own, never into the
+    /// frontmatter: a cursor there goes to the first line after it.
     fn insert_at_cursor(&mut self, text: &str) {
-        self.checkpoint(sage_editor::undo::Kind::Other);
-        let fm_lines = sage_core::split_frontmatter(&self.content.text()).2 as usize;
-        if self.content.cursor().position.line < fm_lines {
-            place(&mut self.content, Cursor { position: Position { line: fm_lines, column: 0 }, selection: None });
-        }
-        let text = self.with_ending(text);
-        self.content.perform(text_editor::Action::Edit(Edit::Paste(Arc::new(text))));
-        self.mark_edited();
+        let (anchor, head) = self.selection();
+        self.apply(edit::insert_body(&self.lines(), anchor, head, text), sage_editor::undo::Kind::Other);
     }
 
     /// The selection as the editing commands see it: anchor and cursor.
@@ -1395,16 +1215,20 @@ impl Tab {
         (anchor, head)
     }
 
-    /// Makes an editing command's change: its lines replaced, then its
-    /// selection, as an edit that autosave then writes.
-    fn apply(&mut self, change: edit::Change) {
-        self.checkpoint(sage_editor::undo::Kind::Other);
+    /// Makes a change: its lines replaced, in the note's line endings, then
+    /// its selection, as one undo step of `kind` that autosave then writes.
+    /// Every edit the app makes to the text goes through here, so none can
+    /// miss the checkpoint or `mark_edited`, which live preview's layout
+    /// follows.
+    fn apply(&mut self, change: edit::Change, kind: sage_editor::undo::Kind) {
+        self.checkpoint(kind);
         let end = self.content.line(change.last).map_or(0, |l| l.text.len());
         self.content.move_to(Cursor {
             position: Position { line: change.last, column: end },
             selection: Some(Position { line: change.first, column: 0 }),
         });
-        self.content.perform(text_editor::Action::Edit(Edit::Paste(Arc::new(change.text))));
+        let text = self.with_ending(&change.text);
+        self.content.perform(text_editor::Action::Edit(Edit::Paste(Arc::new(text))));
         let at = |p: Pos| Position { line: p.line, column: p.col };
         place(&mut self.content, Cursor {
             position: at(change.head),
@@ -1413,22 +1237,12 @@ impl Tab {
         self.mark_edited();
     }
 
-    fn wants_autosave(&self) -> bool {
-        self.loaded && self.dirty && !self.conflict && !self.saving && self.last_edit.elapsed() >= AUTOSAVE_AFTER
-    }
-
-    /// Unsaved, being saved, or in conflict: text the app must not replace.
-    fn busy(&self) -> bool {
-        self.dirty || self.saving || self.conflict
-    }
-
     /// Takes text the app itself just wrote to this note's file, keeping the
-    /// cursor. A tab with edits of its own keeps them; its next save then meets
-    /// the conflict guard.
+    /// cursor, unless the tab has edits of its own (`Disk::follow`).
     fn follow_disk(&mut self, text: String) {
-        if self.loaded && !self.busy() {
+        if self.disk.follow(&text) {
             let cursor = self.content.cursor().position;
-            self.set_text(text);
+            self.show_text(text);
             self.put_cursor(cursor.line, cursor.column);
         }
     }
@@ -1446,7 +1260,7 @@ impl Tab {
 
     /// Puts the cursor on a line, heading or block, now or once loaded.
     fn jump_to(&mut self, jump: Jump) {
-        if !self.loaded {
+        if !self.disk.loaded() {
             self.jump = Some(jump);
             return;
         }
@@ -1527,10 +1341,51 @@ struct PropCompletion {
     selected: usize,
 }
 
-/// The properties whose values are links to notes: typing in one suggests
-/// notes as `[[` does, and what is picked or typed is written as `[[Note]]`.
-fn is_link_property(key: &str) -> bool {
-    key.eq_ignore_ascii_case("links")
+/// What is being edited in the properties widget, of the active note.
+#[derive(Default)]
+struct PropertyEdit {
+    /// Suggestions under a field.
+    complete: Option<PropCompletion>,
+    /// The name being typed for a new property, and its type.
+    new: Option<(sage_editor::properties::PropType, String)>,
+    /// The note and entry whose pills are being edited; the rest show as pills.
+    editing: Option<(String, usize)>,
+    /// The property whose list of types is open.
+    type_menu: Option<usize>,
+}
+
+/// What Esc closed in the properties widget.
+#[derive(Debug, PartialEq)]
+enum Escaped {
+    Suggestions,
+    NewProperty,
+    /// Editing a property's pills: an item left empty goes.
+    Editing,
+}
+
+impl PropertyEdit {
+    /// Esc closes the innermost thing open: the suggestions, else the name of
+    /// a new property, else the pills being edited. The last two stay while
+    /// the palette is open, whose Esc closes the palette. `None` when Esc is
+    /// for something else.
+    fn escape(&mut self, palette_open: bool) -> Option<Escaped> {
+        if self.complete.take().is_some() {
+            Some(Escaped::Suggestions)
+        } else if palette_open {
+            None
+        } else if self.new.take().is_some() {
+            Some(Escaped::NewProperty)
+        } else if self.editing.take().is_some() {
+            Some(Escaped::Editing)
+        } else {
+            None
+        }
+    }
+
+    /// Whether [`PropertyEdit::escape`] would close something.
+    fn takes_escape(&self, palette_open: bool) -> bool {
+        self.complete.is_some() || (!palette_open && (self.new.is_some() || self.editing.is_some()))
+    }
 }
 
 /// Find in the active note. Closed when another tab becomes active.
@@ -1642,12 +1497,9 @@ impl App {
             before_live: ViewMode::Source,
             palette: None,
             completion: None,
-            prop_complete: None,
+            props: PropertyEdit::default(),
             table_draft: None,
-            new_property: None,
-            type_menu: None,
             chip_hover: None,
-            editing_prop: None,
             dismissed: None,
             escape_used: false,
             find: None,
@@ -1781,12 +1633,12 @@ impl App {
             subscriptions.push(iced::event::listen_with(pointer_x));
         }
         // The autosave clock only runs while something is waiting to be saved.
-        if self.tabs.iter().any(|t| t.dirty && !t.conflict) || self.settings_changed.is_some() {
+        if self.tabs.iter().any(|t| t.disk.dirty() && !t.disk.conflict()) || self.settings_changed.is_some() {
             subscriptions.push(iced::time::every(Duration::from_millis(500)).map(|_| Message::Tick));
         }
         // On a polled vault the indexer looks only every 45 s; open notes are
         // checked far more often, so an edit made elsewhere shows up quickly.
-        if self.backend == Some(Backend::Poll) && self.tabs.iter().any(|t| t.loaded) {
+        if self.backend == Some(Backend::Poll) && self.tabs.iter().any(|t| t.disk.loaded()) {
             subscriptions.push(iced::time::every(TAB_POLL).map(|_| Message::PollTabs));
         }
         Subscription::batch(subscriptions)
@@ -1846,13 +1698,11 @@ impl App {
             Message::CancelResolve => {
                 // Only a conflict copy can wait; a disk merge has to be decided.
                 if let Some(tab) = self.tabs.get_mut(self.active) {
-                    if matches!(tab.merge, Some(Resolve { source: ResolveSource::Copy { .. }, .. })) {
-                        tab.merge = None;
-                    }
+                    tab.disk.dismiss_copy();
                 }
             }
             Message::CompareCopy(copy) => {
-                let Some(tab) = self.tabs.get(self.active).filter(|t| t.loaded && t.merge.is_none()) else {
+                let Some(tab) = self.tabs.get(self.active).filter(|t| t.disk.loaded() && t.disk.resolve().is_none()) else {
                     return Task::none();
                 };
                 let (tab, abs) = (tab.id, self.vault.join(&copy));
@@ -1892,12 +1742,12 @@ impl App {
                 // A tab that got edits while the move was under way keeps them:
                 // it stays open as in conflict, so autosave does not keep
                 // failing on a file that is gone. Force save writes it back.
-                let kept: Vec<String> = self.tabs.iter().filter(|t| t.busy() && inside(&t.path)).map(|t| t.path.clone()).collect();
-                let gone = |t: &Tab| inside(&t.path) && !t.busy();
+                let kept: Vec<String> = self.tabs.iter().filter(|t| t.disk.busy() && inside(&t.path)).map(|t| t.path.clone()).collect();
+                let gone = |t: &Tab| inside(&t.path) && !t.disk.busy();
                 self.active = active_after(self.active, &self.tabs, gone);
                 self.tabs.retain(|t| !gone(t));
                 for tab in self.tabs.iter_mut().filter(|t| inside(&t.path)) {
-                    tab.conflict = true;
+                    tab.disk.orphaned();
                 }
                 self.folds.retain(|p, _| !inside(p) || kept.contains(p));
                 self.find = None;
@@ -2125,14 +1975,6 @@ impl App {
                 }
             }
             Message::QuickNoteDone { result: Err(error), .. } => self.notice(format!("Quick Add: {error}")),
-            Message::Captured { path, result: Ok(text) } => {
-                if let Some(tab) = self.tabs.iter_mut().find(|t| t.path == path) {
-                    tab.follow_disk(text);
-                }
-                self.refresh_find(false);
-                self.notice(format!("Added to {path}"));
-            }
-            Message::Captured { result: Err(error), .. } => self.notice(format!("Quick Add: {error}")),
             Message::Written { path, result, done, open } => match result {
                 Ok(text) => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.path == path) {
@@ -2168,7 +2010,7 @@ impl App {
                 // a long note's preview waits for typing to pause, a click on
                 // it may name a line that has moved: it is left alone.
                 let live = self.view_mode == ViewMode::Live;
-                let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.loaded && (live || !t.unparsed)) else {
+                let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.disk.loaded() && (live || !t.derived.unparsed())) else {
                     return Task::none();
                 };
                 let Some(text) = tab.content.line(line as usize).map(|l| l.text.into_owned()) else {
@@ -2176,8 +2018,7 @@ impl App {
                 };
                 // A recurring task gets its next occurrence above it.
                 if let Some(lines) = sage_editor::tasks::toggled(&text, &sage_editor::today()) {
-                    let ending = tab.ending();
-                    tab.replace_line(line as usize, &lines.join(ending));
+                    tab.replace_line(line as usize, &lines);
                     self.refresh_find(false);
                 }
             }
@@ -2191,7 +2032,7 @@ impl App {
                     if let Some(slot) = tab.embeds.get_mut(&key) {
                         *slot = embedded;
                         // A note may embed more.
-                        tab.stale = true;
+                        tab.derived.results_dropped();
                     }
                 }
             }
@@ -2384,16 +2225,16 @@ impl App {
                     text_editor::Action::Drag(_) if !self.left_down => return Task::none(),
                     _ => {}
                 }
-                let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.loaded) else {
+                let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.disk.loaded()) else {
                     return Task::none();
                 };
                 let is_edit = action.is_edit();
                 // A key that was on its way as a merge came up: resolving the
                 // merge replaces the text, and would drop the edit unseen.
-                if is_edit && tab.merge.is_some() {
+                if is_edit && tab.disk.resolve().is_some() {
                     return Task::none();
                 }
-                self.prop_complete = None;
+                self.props.complete = None;
                 if is_edit {
                     let typing = matches!(
                         action,
@@ -2438,7 +2279,7 @@ impl App {
             Message::FileDropped(file) => return self.drop_file(file),
             Message::Attached { tab, result } => return self.on_attached(tab, result),
             Message::OutlineJump(line) => {
-                if let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.loaded) {
+                if let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.disk.loaded()) {
                     tab.put_cursor(line, 0);
                     return iced::widget::operation::focus(EDITOR);
                 }
@@ -2463,14 +2304,14 @@ impl App {
             Message::Live(event) => match event {
                 live_editor::Event::Action(action) => return self.handle(Message::Edit(action)),
                 live_editor::Event::Place(cursor) => {
-                    let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.loaded) else {
+                    let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.disk.loaded()) else {
                         return Task::none();
                     };
                     place(&mut tab.content, cursor);
                     tab.history.break_group();
                     self.completion = None;
                     self.dismissed = None;
-                    self.prop_complete = None;
+                    self.props.complete = None;
                 }
                 live_editor::Event::CtrlClick(position) => {
                     let link = self
@@ -2490,13 +2331,13 @@ impl App {
                 live_editor::Event::Toggle(line) => return self.handle(Message::PreviewTask(line as u32)),
             },
             Message::Property(index, value) => {
-                self.prop_complete = None;
-                if let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.loaded) {
+                self.props.complete = None;
+                if let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.disk.loaded()) {
                     tab.set_property(index, &value);
                 }
             }
             Message::PropertyTyped(entry, item, value) => {
-                if let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.loaded) {
+                if let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.disk.loaded()) {
                     tab.set_property(entry, &value);
                     self.refresh_prop_completion(entry, item, &value);
                 }
@@ -2504,41 +2345,41 @@ impl App {
             Message::PropertySubmit(entry, item) => self.submit_property(entry, item),
             Message::PropertyBlur(entry, item, focused) => {
                 if !focused && self.drop_empty_item(entry, item) {
-                    self.prop_complete = None;
+                    self.props.complete = None;
                     return self.prune_check();
                 }
             }
             Message::NewPropertyOpen => {
-                self.new_property = Some((sage_editor::properties::PropType::Text, String::new()));
+                self.props.new = Some((sage_editor::properties::PropType::Text, String::new()));
                 return iced::widget::operation::focus(iced::widget::Id::from(preview::NEW_PROPERTY));
             }
             Message::NewPropertyType(ty) => {
-                if let Some((current, _)) = &mut self.new_property {
+                if let Some((current, _)) = &mut self.props.new {
                     *current = ty;
                 }
                 return iced::widget::operation::focus(iced::widget::Id::from(preview::NEW_PROPERTY));
             }
             Message::NewPropertyBlur(focused) => {
-                if !focused && self.new_property.as_ref().is_some_and(|(_, s)| s.trim().is_empty()) {
-                    self.new_property = None;
+                if !focused && self.props.new.as_ref().is_some_and(|(_, s)| s.trim().is_empty()) {
+                    self.props.new = None;
                 }
             }
             Message::NewPropertyTyped(s) => {
-                if let Some((_, name)) = &mut self.new_property {
+                if let Some((_, name)) = &mut self.props.new {
                     *name = s;
                 }
             }
             Message::NewPropertySubmit => {
-                let Some((ty, name)) = self.new_property.clone() else { return Task::none() };
+                let Some((ty, name)) = self.props.new.clone() else { return Task::none() };
                 let key = name.trim().to_owned();
                 // Left empty, it closes without adding anything.
                 if key.is_empty() {
-                    self.new_property = None;
+                    self.props.new = None;
                     return Task::none();
                 }
-                let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.loaded) else { return Task::none() };
+                let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.disk.loaded()) else { return Task::none() };
                 if let Some(entry) = tab.add_property(&key) {
-                    self.new_property = None;
+                    self.props.new = None;
                     // The name's own kind (tags, links) stays a list; otherwise the chosen type applies.
                     if let Some(current) = tab.property(entry).filter(|e| !matches!(e.value, sage_editor::properties::Value::List { .. })) {
                         let value = sage_editor::properties::convert(&current.value, ty);
@@ -2547,7 +2388,7 @@ impl App {
                     let path = tab.path.clone();
                     self.settings.property_types.insert(key.to_lowercase(), ty.id().to_owned());
                     self.settings_edited();
-                    self.editing_prop = Some((path, entry));
+                    self.props.editing = Some((path, entry));
                     return iced::widget::operation::focus(iced::widget::Id::from(preview::property_id(entry, 0)));
                 }
             }
@@ -2563,9 +2404,9 @@ impl App {
                 return open;
             }
             Message::PropertyToday(entry) => {
-                self.prop_complete = None;
+                self.props.complete = None;
                 let template = self.tabs.get(self.active).is_some_and(|t| t.path.starts_with(&format!("{}/", self.template_config().folder)));
-                let Some(current) = self.tabs.get(self.active).filter(|t| t.loaded).and_then(|t| t.property(entry)) else { return Task::none() };
+                let Some(current) = self.tabs.get(self.active).filter(|t| t.disk.loaded()).and_then(|t| t.property(entry)) else { return Task::none() };
                 let chosen = self.chosen_type(&current.key);
                 let date_time = sage_editor::properties::type_of(&current.value, chosen) == Some(sage_editor::properties::PropType::DateTime);
                 let now = sage_editor::now();
@@ -2580,39 +2421,41 @@ impl App {
                 }
             }
             Message::PropertyEdit(None) => {
-                self.editing_prop = None;
-                self.prop_complete = None;
+                self.props.editing = None;
+                self.props.complete = None;
                 return self.prune_check();
             }
             Message::PropertyEdit(Some(entry)) => {
-                self.prop_complete = None;
-                let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.loaded) else { return Task::none() };
-                self.editing_prop = Some((tab.path.clone(), entry));
+                self.props.complete = None;
+                let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.disk.loaded()) else { return Task::none() };
+                self.props.editing = Some((tab.path.clone(), entry));
+                // The last item of a list takes the focus; an empty list gets one to type into.
                 let focus = match tab.property(entry).map(|e| e.value) {
-                    Some(sage_editor::properties::Value::List { mut items, block }) => {
-                        if items.is_empty() {
-                            items.push(String::new());
-                            tab.set_property(entry, &sage_editor::properties::Value::List { items: items.clone(), block });
+                    Some(sage_editor::properties::Value::List { items, .. }) if !items.is_empty() => items.len() - 1,
+                    Some(value) => match sage_editor::properties::with_new_item(value) {
+                        Some((value, item)) => {
+                            tab.set_property(entry, &value);
+                            item
                         }
-                        items.len() - 1
-                    }
-                    _ => 0,
+                        None => 0,
+                    },
+                    None => 0,
                 };
                 return iced::widget::operation::focus(iced::widget::Id::from(preview::property_id(entry, focus)));
             }
             Message::PropertyRemove(i) => {
-                self.editing_prop = None;
-                self.prop_complete = None;
-                self.type_menu = None;
-                if let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.loaded) {
+                self.props.editing = None;
+                self.props.complete = None;
+                self.props.type_menu = None;
+                if let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.disk.loaded()) {
                     tab.remove_property(i);
                 }
             }
-            Message::PropertyTypeMenu(i) => self.type_menu = if self.type_menu == Some(i) { None } else { Some(i) },
+            Message::PropertyTypeMenu(i) => self.props.type_menu = if self.props.type_menu == Some(i) { None } else { Some(i) },
             Message::PropertyType(entry, ty) => {
-                self.prop_complete = None;
-                self.type_menu = None;
-                let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.loaded) else { return Task::none() };
+                self.props.complete = None;
+                self.props.type_menu = None;
+                let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.disk.loaded()) else { return Task::none() };
                 let Some(current) = tab.property(entry) else { return Task::none() };
                 let key = current.key.to_lowercase();
                 let value = sage_editor::properties::convert(&current.value, ty);
@@ -2622,19 +2465,17 @@ impl App {
             }
             Message::PropertyPick(i) => self.accept_property(Some(i)),
             Message::PropertyAdd(entry) => {
-                self.prop_complete = None;
-                let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.loaded) else { return Task::none() };
-                let Some(sage_editor::properties::Value::List { mut items, block }) = tab.property(entry).map(|e| e.value) else {
+                self.props.complete = None;
+                let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.disk.loaded()) else { return Task::none() };
+                let Some((value, next)) = tab.property(entry).and_then(|e| sage_editor::properties::with_new_item(e.value)) else {
                     return Task::none();
                 };
-                items.push(String::new());
-                let next = items.len() - 1;
-                tab.set_property(entry, &sage_editor::properties::Value::List { items, block });
+                tab.set_property(entry, &value);
                 return iced::widget::operation::focus(iced::widget::Id::from(preview::property_id(entry, next)));
             }
             Message::Table(start, edit) => {
                 use tables::Edit;
-                let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.loaded) else { return Task::none() };
+                let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.disk.loaded()) else { return Task::none() };
                 match edit {
                     Edit::Cell(r, c, s) => {
                         self.table_draft = Some((start, r, c, s.clone()));
@@ -2669,15 +2510,14 @@ impl App {
                 }
             }
             // Keys for the suggestions under a property field, which has the focus.
-            Message::Key(Shortcut::Escape) if self.prop_complete.is_some() => self.prop_complete = None,
-            Message::Key(Shortcut::Escape) if self.new_property.is_some() && self.palette.is_none() => self.new_property = None,
-            Message::Key(Shortcut::Escape) if self.editing_prop.is_some() && self.palette.is_none() => {
-                self.editing_prop = None;
-                return self.prune_check();
+            Message::Key(Shortcut::Escape) if self.props.takes_escape(self.palette.is_some()) => {
+                if self.props.escape(self.palette.is_some()) == Some(Escaped::Editing) {
+                    return self.prune_check();
+                }
             }
-            Message::Key(Shortcut::Tab) if self.prop_complete.is_some() => self.accept_property(None),
-            Message::Key(direction @ (Shortcut::Up | Shortcut::Down)) if self.prop_complete.is_some() => {
-                if let Some(c) = &mut self.prop_complete {
+            Message::Key(Shortcut::Tab) if self.props.complete.is_some() => self.accept_property(None),
+            Message::Key(direction @ (Shortcut::Up | Shortcut::Down)) if self.props.complete.is_some() => {
+                if let Some(c) = &mut self.props.complete {
                     let last = c.items.len().saturating_sub(1);
                     c.selected = if matches!(direction, Shortcut::Up) { c.selected.saturating_sub(1) } else { (c.selected + 1).min(last) };
                 }
@@ -2685,7 +2525,7 @@ impl App {
             Message::Tick => {
                 // A note a rename is moving waits for it quietly; `rename_done` saves it.
                 let due: Vec<usize> =
-                    (0..self.tabs.len()).filter(|&i| self.tabs[i].wants_autosave() && !self.rename_holds(&self.tabs[i].path)).collect();
+                    (0..self.tabs.len()).filter(|&i| self.tabs[i].disk.wants_autosave(Instant::now()) && !self.rename_holds(&self.tabs[i].path)).collect();
                 let mut saves: Vec<Task<Message>> = due.into_iter().map(|i| self.save(i, false)).collect();
                 if self.settings_changed.is_some_and(|at| at.elapsed() >= AUTOSAVE_AFTER) {
                     saves.push(self.save_settings());
@@ -2828,7 +2668,7 @@ impl App {
                     for tab in &mut self.tabs {
                         tab.views.clear();
                         tab.task_lists.clear();
-                        tab.stale = true;
+                        tab.derived.results_dropped();
                     }
                 }
                 return self.check_reminders();
@@ -2903,7 +2743,7 @@ impl App {
                 self.palette = Some(Palette { mode: PaletteMode::NewNote, ..Palette::default() });
                 return iced::widget::operation::focus(PALETTE_INPUT);
             }
-            Command::DeleteNote => match self.tabs.get(self.active).filter(|t| t.loaded) {
+            Command::DeleteNote => match self.tabs.get(self.active).filter(|t| t.disk.loaded()) {
                 Some(tab) => self.ask_delete(tab.path.clone(), false),
                 None => self.notice("Open the note to delete, or right-click it in the tree".into()),
             },
@@ -2950,12 +2790,12 @@ impl App {
             }
             Command::Find => return self.open_find(),
             Command::RenameNote => {
-                if let Some(tab) = self.tabs.get(self.active).filter(|t| t.loaded) {
+                if let Some(tab) = self.tabs.get(self.active).filter(|t| t.disk.loaded()) {
                     return self.start_rename(tab.path.clone());
                 }
             }
             Command::MoveNote => {
-                if let Some(tab) = self.tabs.get(self.active).filter(|t| t.loaded) {
+                if let Some(tab) = self.tabs.get(self.active).filter(|t| t.disk.loaded()) {
                     return self.start_move(tab.path.clone());
                 }
             }
@@ -2982,7 +2822,7 @@ impl App {
                     return Task::none();
                 }
                 // Not while a merge waits: resolving it replaces the text, and the edit with it.
-                let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.loaded && t.merge.is_none()) else { return Task::none() };
+                let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.disk.loaded() && t.disk.resolve().is_none()) else { return Task::none() };
                 let line = tab.content.cursor().position.line;
                 let Some(old) = tab.content.line(line).map(|l| l.text.into_owned()) else { return Task::none() };
                 let rest = old.trim_start();
@@ -2997,7 +2837,7 @@ impl App {
                 let gap = if body.ends_with(' ') || body.ends_with("] ") { "" } else { " " };
                 let mark = if command == Command::WaitingFor { format!("#{} ➕ {} ", sage_editor::log::WAITING_TAG, sage_editor::today()) } else { String::new() };
                 let new = format!("{indent}{body}{gap}{mark}@");
-                tab.replace_line(line, &new);
+                tab.replace_line(line, std::slice::from_ref(&new));
                 tab.put_cursor(line, new.len());
                 self.refresh_completion();
             }
@@ -3111,16 +2951,15 @@ impl App {
                 self.load_reminders();
                 let mut reads = Vec::new();
                 for i in 0..self.tabs.len() {
-                    self.tabs[i].links_stale = true;
                     // Re-read open notes that changed. on_loaded decides whether
                     // that is a no-op (our own save), a reload or a conflict.
-                    if self.tabs[i].loaded && paths.contains(&self.tabs[i].path) {
+                    if self.tabs[i].disk.loaded() && paths.contains(&self.tabs[i].path) {
                         reads.push(self.read(self.tabs[i].id, &self.tabs[i].path));
                     }
                     // Any change can alter what a view matches; `sync_previews`
                     // runs them again. An embed that was missing may exist now.
                     let tab = &mut self.tabs[i];
-                    tab.index_stale = true;
+                    tab.derived.index_changed();
                     tab.embeds.retain(|_, embed| match embed {
                         Embedded::Loading => true,
                         Embedded::Image { path, .. } | Embedded::Svg { path, .. } | Embedded::Note { path, .. } => {
@@ -3128,7 +2967,6 @@ impl App {
                         }
                         Embedded::Missing(_) => false,
                     });
-                    tab.stale = true;
                 }
                 reads.push(self.scan_folders());
                 return Task::batch(reads);
@@ -3140,7 +2978,7 @@ impl App {
                     self.load_reminders();
                     return self.check_reminders();
                 }
-                if !self.tabs.iter().any(|t| t.conflict) && Instant::now() >= self.status_until {
+                if !self.tabs.iter().any(|t| t.disk.conflict()) && Instant::now() >= self.status_until {
                     self.status = format!("{files} files indexed, last pass {took_ms} ms");
                 }
             }
@@ -3201,7 +3039,7 @@ impl App {
         // Navigating changes the current tab instead of adding one. A tab with
         // unsaved text, or a pinned one, is left as it is and the note opens
         // beside it, so nothing is lost.
-        let replaces = self.tabs.get(self.active).is_some_and(|t| !t.busy() && !self.pinned.contains(&t.path));
+        let replaces = self.tabs.get(self.active).is_some_and(|t| !t.disk.busy() && !self.pinned.contains(&t.path));
         if replaces {
             self.tabs[self.active] = tab;
         } else {
@@ -3261,20 +3099,7 @@ impl App {
     /// The vault path a link key resolves to, by the indexer's rule: a file
     /// name, else for a bare key a note's frontmatter `id`.
     fn resolve(&self, key: &str) -> Option<String> {
-        let reader = self.reader.as_ref()?;
-        let name = key.rsplit('/').next().unwrap_or("");
-        let mut stmt = reader.prepare_cached("SELECT path FROM files WHERE name_key = ?1").ok()?;
-        let paths: Vec<String> = stmt.query_map([name], |r| r.get(0)).ok()?.flatten().collect();
-        if let Some(path) = sage_core::resolve(key, paths.iter().map(String::as_str)) {
-            return Some(path.to_owned());
-        }
-        if name.is_empty() || name != key {
-            return None;
-        }
-        let mut stmt = reader
-            .prepare_cached("SELECT path FROM files WHERE id_key = ?1 ORDER BY length(path), path LIMIT 1")
-            .ok()?;
-        stmt.query_row([key], |r| r.get(0)).ok()
+        sage_query::notes::resolve(self.reader.as_ref()?, key)
     }
 
     /// The typed document a link key resolves to, if it is one.
@@ -3289,12 +3114,28 @@ impl App {
         // Read from where the note was before a rename moved it: no longer its
         // text. A tab still waiting for its first read reads the new place.
         if tab.path != path {
-            let (loaded, id, current) = (tab.loaded, tab.id, tab.path.clone());
+            let (loaded, id, current) = (tab.disk.loaded(), tab.id, tab.path.clone());
             return if loaded { Task::none() } else { self.read(id, &current) };
         }
-        match result {
-            Ok(text) if !tab.loaded => {
-                tab.set_text(text);
+        let text = match result {
+            Ok(text) => text,
+            Err(error) if !tab.disk.loaded() => {
+                let id = tab.id;
+                self.active = active_after(self.active, &self.tabs, |t| t.id == id);
+                self.tabs.remove(i);
+                self.notice(format!("Cannot open {path}: {error}"));
+                self.persist();
+                return Task::none();
+            }
+            Err(error) => {
+                self.notice(format!("{path}: {error}"));
+                return Task::none();
+            }
+        };
+        let content = &tab.content;
+        match tab.disk.read(text, || content.text(), Instant::now()) {
+            Read::First(text) => {
+                tab.show_text(text);
                 if let Some(jump) = tab.jump.take() {
                     tab.jump_to(jump);
                 }
@@ -3305,48 +3146,43 @@ impl App {
                 }
                 return links;
             }
-            // Our own save coming back, or a touch.
-            Ok(text) if text == tab.base => {}
-            // The save under way decides what the disk holds; look again after it.
-            Ok(_) if tab.saving => tab.reread = true,
-            // Changed elsewhere: reloaded, or merged with the edits made here.
-            Ok(text) => return self.merge_disk(i, text),
-            Err(error) if !tab.loaded => {
-                let id = tab.id;
-                self.active = active_after(self.active, &self.tabs, |t| t.id == id);
-                self.tabs.remove(i);
-                self.notice(format!("Cannot open {path}: {error}"));
-                self.persist();
+            Read::Unchanged | Read::Later => return Task::none(),
+            Read::Merged { take, had_edits } => {
+                tab.show_merge(&take);
+                if had_edits {
+                    self.notice(format!("Merged the changes made to {path} elsewhere with yours"));
+                } else {
+                    self.status = format!("Reloaded {path}, it changed on disk");
+                }
             }
-            Err(error) => self.notice(format!("{path}: {error}")),
+            // Autosave waits until the user has decided.
+            Read::Conflicts(n) => {
+                let sections = if n == 1 { "1 section" } else { &format!("{n} sections") };
+                self.notice(format!("{path} changed on disk where you were editing: {sections} to decide"));
+            }
+        }
+        if i == self.active {
+            self.refresh_find(false);
         }
         Task::none()
     }
 
     fn save(&mut self, i: usize, force: bool) -> Task<Message> {
         let backend = self.backend.unwrap_or(Backend::Poll);
-        if self.tabs.get(i).is_some_and(|t| t.loaded && (t.dirty || force) && self.rename_holds(&t.path)) {
+        if self.tabs.get(i).is_some_and(|t| t.disk.loaded() && (t.disk.dirty() || force) && self.rename_holds(&t.path)) {
             self.notice(format!("{} is being moved; it is saved once that is done", self.tabs[i].path));
             return Task::none();
         }
-        let Some(tab) = self.tabs.get_mut(i).filter(|t| t.loaded && !t.saving) else {
-            return Task::none();
-        };
-        if !tab.dirty && !force {
-            return Task::none();
-        }
-        tab.saving = true;
-        let (abs, path, seq, id) = (self.vault.join(&tab.path), tab.path.clone(), tab.edit_seq, tab.id);
-        let (text, base) = (tab.content.text(), tab.base.clone());
+        let Some(tab) = self.tabs.get_mut(i) else { return Task::none() };
+        let Some(job) = tab.disk.start_save(force) else { return Task::none() };
+        let (abs, path, seq, id) = (self.vault.join(&tab.path), tab.path.clone(), job.seq, tab.id);
+        let text = tab.content.text();
         Task::perform(
             async move {
                 let written = text.clone();
-                tokio::task::spawn_blocking(move || {
-                    if force {
-                        sage_editor::save(&abs, &written, backend).map_err(|e| SaveError::Io(format!("{e:#}")))
-                    } else {
-                        sage_editor::save_guarded(&abs, &base, &written, backend)
-                    }
+                tokio::task::spawn_blocking(move || match job.base {
+                    Some(base) => sage_editor::save_guarded(&abs, &base, &written, backend),
+                    None => sage_editor::save(&abs, &written, backend).map_err(|e| SaveError::Io(format!("{e:#}"))),
                 })
                 .await
                 .unwrap_or_else(|e| Err(SaveError::Io(e.to_string())))
@@ -3358,112 +3194,73 @@ impl App {
 
     fn on_saved(&mut self, id: u64, path: String, seq: u64, result: Result<String, SaveError>) -> Task<Message> {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else { return Task::none() };
-        tab.saving = false;
-        let mut closing = Task::none();
-        match result {
-            // Written where the note was before it moved. `rename_holds` keeps
-            // saves from starting while a move is under way, so this should not
-            // happen; if it does, the write is no save of the note where it is
-            // now: the tab stays unsaved, and the user hears of the stray file.
-            Ok(_) if tab.path != path => {
-                tab.dirty = true;
-                tab.last_edit = Instant::now();
+        // A checkbox ticked in the editor closes the task notes it links to.
+        let targets = match &result {
+            Ok(text) if tab.path == path => sage_editor::tasks::checked_links(tab.disk.base(), text),
+            _ => Vec::new(),
+        };
+        // Written where the note was before it moved. `rename_holds` keeps
+        // saves from starting while a move is under way, so this should not
+        // happen; if it does, the user hears of the stray file.
+        let moved = tab.path != path;
+        match tab.disk.saved(seq, result, moved, Instant::now()) {
+            Saved::Stray => {
                 let now = tab.path.clone();
                 self.notice(format!("{path} was written after the note moved to {now}; {now} is saved next, check {path}"));
+                Task::none()
             }
-            Ok(text) => {
-                let targets = sage_editor::tasks::checked_links(&tab.base, &text);
-                if !targets.is_empty() {
-                    let (db_path, vault, from) = (self.db_path.clone(), self.vault.clone(), path.clone());
-                    let backend = self.backend.unwrap_or(Backend::Poll);
-                    closing = Task::perform(
-                        async move {
-                            tokio::task::spawn_blocking(move || close_linked_notes(&db_path, &vault, &from, &targets, backend))
-                                .await
-                                .unwrap_or_default()
-                        },
-                        Message::TaskNotesClosed,
-                    );
-                }
-                let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else { return closing };
-                tab.base = text;
-                tab.conflict = false;
-                // "Overwrite file on disk" settles a merge that was waiting.
-                if matches!(tab.merge, Some(Resolve { source: ResolveSource::Disk { .. }, .. })) {
-                    tab.merge = None;
-                }
-                tab.dirty = tab.edit_seq != seq;
+            Saved::Written { reread } => {
                 self.status = format!("Saved {path}");
-                if std::mem::take(&mut tab.reread) {
+                let closing = self.close_linked(&path, targets);
+                if reread {
                     return Task::batch([closing, self.read(id, &path)]);
                 }
+                closing
             }
             // The file changed since the tab last read it: merge rather than refuse.
-            Err(SaveError::Conflict) => {
-                tab.reread = false;
+            Saved::Conflict => {
                 let current = tab.path.clone();
-                return self.read(id, &current);
+                self.read(id, &current)
             }
-            Err(SaveError::Io(error)) => {
-                // Back off so autosave does not retry on every tick.
-                tab.last_edit = Instant::now();
+            Saved::Failed(error) => {
                 self.notice(format!("Could not save {path}: {error}"));
+                Task::none()
             }
         }
-        closing
     }
 
-    /// The note changed on disk: takes the change into the tab. With no edits
-    /// here that is a reload; edits on both sides merge line by line, and only
-    /// sections both sides changed differently wait for the user.
-    fn merge_disk(&mut self, i: usize, theirs: String) -> Task<Message> {
-        let tab = &mut self.tabs[i];
-        let merge = sage_editor::merge::merge3(&tab.base, &tab.content.text(), &theirs);
-        let (path, had_edits, conflicts) = (tab.path.clone(), tab.dirty, merge.conflicts());
-        if conflicts == 0 {
-            tab.take_merge(&merge, &[], theirs);
-            if had_edits {
-                self.notice(format!("Merged the changes made to {path} elsewhere with yours"));
-            } else {
-                self.status = format!("Reloaded {path}, it changed on disk");
-            }
-        } else {
-            // Autosave waits until the user has decided.
-            tab.conflict = true;
-            tab.merge = Some(Resolve { source: ResolveSource::Disk { theirs }, merge, choices: vec![None; conflicts] });
-            let sections = if conflicts == 1 { "1 section" } else { &format!("{conflicts} sections") };
-            self.notice(format!("{path} changed on disk where you were editing: {sections} to decide"));
+    /// Closes the task notes `targets` names, linked from `from`, off the UI thread.
+    fn close_linked(&self, from: &str, targets: Vec<String>) -> Task<Message> {
+        if targets.is_empty() {
+            return Task::none();
         }
-        if i == self.active {
-            self.refresh_find(false);
-        }
-        Task::none()
+        let (db_path, vault, from) = (self.db_path.clone(), self.vault.clone(), from.to_owned());
+        let backend = self.backend.unwrap_or(Backend::Poll);
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || close_linked_notes(&db_path, &vault, &from, &targets, backend))
+                    .await
+                    .unwrap_or_default()
+            },
+            Message::TaskNotesClosed,
+        )
     }
 
     fn active_resolve(&mut self) -> Option<&mut Resolve> {
-        self.tabs.get_mut(self.active)?.merge.as_mut()
+        self.tabs.get_mut(self.active)?.disk.resolve_mut()
     }
 
     /// Takes the resolve panel's choices once every conflict has one.
     fn apply_resolve(&mut self) -> Task<Message> {
         let Some(tab) = self.tabs.get_mut(self.active) else { return Task::none() };
-        let Some(resolve) = tab.merge.take() else { return Task::none() };
-        let Some(choices) = resolve.choices.iter().copied().collect::<Option<Vec<Choice>>>() else {
-            tab.merge = Some(resolve);
-            return Task::none();
-        };
-        match resolve.source {
-            ResolveSource::Disk { theirs } => {
-                tab.take_merge(&resolve.merge, &choices, theirs);
+        let Some(settled) = tab.disk.settle(Instant::now()) else { return Task::none() };
+        tab.show_merge(&settled.take);
+        match settled.copy {
+            // The copy has nothing left to offer.
+            Some(copy) => self.trash_file(copy),
+            None => {
                 self.status = format!("Merged {}", tab.path);
                 Task::none()
-            }
-            // The disk still holds this note's text, so it stays the base and
-            // autosave writes the merge. The copy has nothing left to offer.
-            ResolveSource::Copy { path: copy } => {
-                let base = tab.base.clone();
-                tab.take_merge(&resolve.merge, &choices, base);
-                self.trash_file(copy)
             }
         }
     }
@@ -3471,23 +3268,22 @@ impl App {
     /// Compares a OneDrive conflict copy with its note: lines both have are
     /// kept, every difference is the user's to choose.
     fn compare_copy(&mut self, tab: u64, copy: String, text: &str) -> Task<Message> {
-        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab && t.loaded && t.merge.is_none()) else {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab && t.disk.loaded() && t.disk.resolve().is_none()) else {
             return Task::none();
         };
         let merge = sage_editor::merge::diff2(&tab.content.text(), text);
-        let conflicts = merge.conflicts();
-        if conflicts == 0 {
+        if merge.conflicts() == 0 {
             self.notice(format!("{copy} is the same as this note, so it goes to .trash"));
             return self.trash_file(copy);
         }
-        tab.merge = Some(Resolve { source: ResolveSource::Copy { path: copy }, merge, choices: vec![None; conflicts] });
+        tab.disk.offer_copy(copy, merge);
         Task::none()
     }
 
     /// Stats the open notes off the UI thread; `on_polled` reads the changed ones.
     fn poll_tabs(&mut self) -> Task<Message> {
         let files: Vec<(u64, String, PathBuf)> =
-            self.tabs.iter().filter(|t| t.loaded).map(|t| (t.id, t.path.clone(), self.vault.join(&t.path))).collect();
+            self.tabs.iter().filter(|t| t.disk.loaded()).map(|t| (t.id, t.path.clone(), self.vault.join(&t.path))).collect();
         if self.polling || files.is_empty() {
             return Task::none();
         }
@@ -3510,9 +3306,7 @@ impl App {
         for (id, path, stamp) in stamps {
             // A note that is gone was moved or deleted; the indexer reports that.
             let (Some(tab), Some(stamp)) = (self.tabs.iter_mut().find(|t| t.id == id && t.path == path), stamp) else { continue };
-            // The first stamp is only a reference point. Our own saves change it
-            // too; their read finds the text equal to the base and stops there.
-            if tab.disk_stamp.replace(stamp).is_some_and(|old| old != stamp) {
+            if tab.disk.polled(stamp) {
                 changed.push((id, path));
             }
         }
@@ -3589,7 +3383,7 @@ impl App {
     /// text that is not on disk yet.
     fn busy_inside(&self, path: &str, folder: bool) -> Option<String> {
         let inside = |p: &str| p == path || (folder && p.strip_prefix(path).is_some_and(|rest| rest.starts_with('/')));
-        self.tabs.iter().find(|t| t.busy() && inside(&t.path)).map(|t| t.path.clone())
+        self.tabs.iter().find(|t| t.disk.busy() && inside(&t.path)).map(|t| t.path.clone())
     }
 
     /// Moves a file or folder into the vault's `.trash` folder under a free
@@ -3668,7 +3462,7 @@ impl App {
         for tab in &mut self.tabs {
             tab.views.clear();
             tab.task_lists.clear();
-            tab.stale = true;
+            tab.derived.results_dropped();
         }
     }
 
@@ -3724,7 +3518,7 @@ impl App {
     /// Runs an editing command on the active note. Keys with nothing special
     /// to do there do what they always do.
     fn edit_op(&mut self, op: EditOp) -> Task<Message> {
-        let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.loaded && t.merge.is_none()) else {
+        let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.disk.loaded() && t.disk.resolve().is_none()) else {
             return Task::none();
         };
         if matches!(op, EditOp::Undo | EditOp::Redo) {
@@ -3760,7 +3554,7 @@ impl App {
             };
             return self.handle(Message::Edit(text_editor::Action::Edit(fallback)));
         };
-        tab.apply(change);
+        tab.apply(change, sage_editor::undo::Kind::Other);
         self.refresh_completion();
         self.refresh_find(false);
         Task::none()
@@ -3769,7 +3563,7 @@ impl App {
     /// Saves the clipboard's picture, if it holds one and no text, next to
     /// the active note and embeds it there.
     fn paste_image(&mut self) -> Task<Message> {
-        let Some(tab) = self.tabs.get(self.active).filter(|t| t.loaded) else { return Task::none() };
+        let Some(tab) = self.tabs.get(self.active).filter(|t| t.disk.loaded()) else { return Task::none() };
         let (vault, note, tab) = (self.vault.clone(), tab.path.clone(), tab.id);
         let name = sage_editor::obsidian::pasted_name(sage_editor::now());
         Task::perform(
@@ -3789,7 +3583,7 @@ impl App {
     /// A file dropped on the window: a picture is copied into the active
     /// note's attachments folder and embedded where the cursor is.
     fn drop_file(&mut self, file: PathBuf) -> Task<Message> {
-        let Some(tab) = self.tabs.get(self.active).filter(|t| t.loaded && t.merge.is_none()) else {
+        let Some(tab) = self.tabs.get(self.active).filter(|t| t.disk.loaded() && t.disk.resolve().is_none()) else {
             return Task::none();
         };
         if !matches!(self.view_mode, ViewMode::Source | ViewMode::Split | ViewMode::Live) || self.settings_open || self.tasks.is_some() {
@@ -3826,12 +3620,12 @@ impl App {
                 return Task::none();
             }
         };
-        let Some(i) = self.tabs.iter().position(|t| t.id == tab && t.loaded) else {
+        let Some(i) = self.tabs.iter().position(|t| t.id == tab && t.disk.loaded()) else {
             self.notice(format!("Saved {path}"));
             return Task::none();
         };
         // Resolving the merge replaces the text, and the link with it.
-        if self.tabs[i].merge.is_some() {
+        if self.tabs[i].disk.resolve().is_some() {
             self.notice(format!("Saved {path}; not linked while {} has changes to resolve", self.tabs[i].path));
             return Task::none();
         }
@@ -3851,7 +3645,7 @@ impl App {
         self.tab_menu = None;
         let (gone, kept): (Vec<usize>, Vec<usize>) = (0..self.tabs.len())
             .filter(|&i| selected(i) && !self.pinned.contains(&self.tabs[i].path))
-            .partition(|&i| !self.tabs[i].busy());
+            .partition(|&i| !self.tabs[i].disk.busy());
         if !kept.is_empty() {
             self.notice(format!("{} tab(s) with unsaved changes stay open", kept.len()));
         }
@@ -3884,7 +3678,7 @@ impl App {
         self.menu = None;
         self.tab_menu = None;
         let Some(tab) = self.tabs.get(i) else { return };
-        if tab.dirty {
+        if tab.disk.dirty() {
             // Closing would drop unsaved text; autosave will finish shortly.
             self.notice(format!("{} has unsaved changes. Save first (Ctrl+S)", tab.path));
             return;
@@ -3919,13 +3713,13 @@ impl App {
         // it off, since a note on OneDrive is rewritten in place. A second
         // close does not wait for a save that hangs, on a lost network drive.
         // A rename under way holds saves back, and starts them when it is done.
-        if !force && (self.renaming.is_some() || self.tabs.iter().any(|t| t.saving)) {
+        if !force && (self.renaming.is_some() || self.tabs.iter().any(|t| t.disk.saving())) {
             return Task::perform(
                 async { tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(100))).await },
                 move |_| Message::Quit { force },
             );
         }
-        let unsaved: Vec<&str> = self.tabs.iter().filter(|t| t.busy()).map(|t| t.title.as_str()).collect();
+        let unsaved: Vec<&str> = self.tabs.iter().filter(|t| t.disk.busy()).map(|t| t.title.as_str()).collect();
         if !force {
             if let [first, rest @ ..] = unsaved.as_slice() {
                 let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
@@ -4047,30 +3841,31 @@ impl App {
     /// every view of every open note again would be work nobody sees.
     fn sync_previews(&mut self) -> Task<Message> {
         let mut loads = Vec::new();
-        let (preview, live, outline_open) = (self.view_mode != ViewMode::Source, self.view_mode == ViewMode::Live, self.outline_open);
-        self.settling = self.tabs.get_mut(self.active).is_some_and(|tab| tab.catch_up(preview, live, outline_open));
-        if self.tabs.get(self.active).is_some_and(|t| t.links_stale) {
-            self.tabs[self.active].links_stale = false;
+        let shown = derived::Shown {
+            preview: self.view_mode != ViewMode::Source,
+            live: self.view_mode == ViewMode::Live,
+            outline: self.outline_open,
+        };
+        self.settling = self.tabs.get_mut(self.active).is_some_and(|tab| tab.catch_up(shown));
+        if self.tabs.get_mut(self.active).is_some_and(|t| t.derived.take_links()) {
             loads.push(self.load_links(self.active));
         }
         // The index changed: views, task lists and the documents links name
         // run again, though not on every change of a burst. Until then the
         // old results show; the Settle tick comes back for the rest.
-        if let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.index_stale) {
-            if self.previews_run.elapsed() >= PREVIEWS_EVERY {
-                self.previews_run = Instant::now();
-                tab.index_stale = false;
-                tab.views.clear();
-                tab.task_lists.clear();
-                tab.docs.clear();
-                tab.stale = true;
-            } else {
-                self.settling = true;
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            match tab.derived.take_index(&mut self.previews_run, Instant::now()) {
+                Rerun::Now => {
+                    tab.views.clear();
+                    tab.task_lists.clear();
+                    tab.docs.clear();
+                }
+                Rerun::Later => self.settling = true,
+                Rerun::No => {}
             }
         }
         let i = self.active;
-        if self.tabs.get(i).is_some_and(|t| t.stale) {
-            self.tabs[i].stale = false;
+        if self.tabs.get_mut(i).is_some_and(|t| t.derived.take_stale()) {
             let (mut ignored, mut sources, mut queries) = (Vec::new(), Vec::new(), Vec::new());
             preview::collect(&self.tabs[i].preview, &mut ignored, &mut sources, &mut queries);
             let sources: Vec<String> = sources.into_iter().map(str::to_owned).collect();
@@ -4224,18 +4019,7 @@ impl App {
             }
         }
         let (Some(reader), Some(tab)) = (&self.reader, self.tabs.get_mut(i)) else { return Task::none() };
-        let rows = reader
-            .prepare_cached(
-                "SELECT DISTINCT b.src_path, b.src_title
-                 FROM v_backlinks b JOIN files f ON f.id = b.file_id
-                 WHERE f.path = ?1 AND b.src_file_id <> b.file_id
-                 ORDER BY b.src_title COLLATE NOCASE",
-            )
-            .and_then(|mut stmt| {
-                stmt.query_map([&tab.path], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<Result<Vec<_>, _>>()
-            });
-        if let Ok(rows) = rows {
+        if let Ok(rows) = sage_query::notes::backlinks(reader, &tab.path) {
             tab.backlinks = rows;
         }
         if let Ok(rows) = tasks::followups(reader, &tab.path) {
@@ -4259,19 +4043,7 @@ impl App {
             move |(path, rows)| Message::TimelineLoaded { tab: id, path, asked, rows },
         );
 
-        let rows = reader
-            .prepare_cached(
-                "SELECT l.target, d.path FROM links l
-                 JOIN files s ON s.id = l.src_file_id
-                 LEFT JOIN files d ON d.id = l.dst_file_id
-                 WHERE s.path = ?1 AND l.target <> '' AND (d.id IS NULL OR d.id <> s.id)
-                 ORDER BY l.line, l.col",
-            )
-            .and_then(|mut stmt| {
-                stmt.query_map([&tab.path], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
-                    .collect::<Result<Vec<_>, _>>()
-            });
-        if let Ok(rows) = rows {
+        if let Ok(rows) = sage_query::notes::outgoing(reader, &tab.path) {
             let mut seen = HashSet::new();
             tab.outgoing = rows
                 .into_iter()
@@ -4326,7 +4098,7 @@ impl App {
             self.notice("A rename is under way; try again once it is done".into());
             return Task::none();
         }
-        if let Some(tab) = self.tabs.iter().find(|t| t.busy() && moves(&request, &t.path)) {
+        if let Some(tab) = self.tabs.iter().find(|t| t.disk.busy() && moves(&request, &t.path)) {
             self.notice(format!("Save {} before renaming it", tab.path));
             return Task::none();
         }
@@ -4344,7 +4116,7 @@ impl App {
 
     fn run_rename(&mut self, request: Move) -> Task<Message> {
         // Notes with unsaved text are never rewritten underneath the editor.
-        let busy: HashSet<String> = self.tabs.iter().filter(|t| t.busy()).map(|t| t.path.clone()).collect();
+        let busy: HashSet<String> = self.tabs.iter().filter(|t| t.disk.busy()).map(|t| t.path.clone()).collect();
         if let Some(path) = busy.iter().find(|path| moves(&request, path)) {
             self.notice(format!("Save {path} before renaming it"));
             return Task::none();
@@ -4419,7 +4191,7 @@ impl App {
     /// are saved now, under whatever path they have after it.
     fn rename_done(&mut self) -> Task<Message> {
         self.renaming = None;
-        let held: Vec<usize> = (0..self.tabs.len()).filter(|&i| self.tabs[i].dirty && !self.tabs[i].conflict).collect();
+        let held: Vec<usize> = (0..self.tabs.len()).filter(|&i| self.tabs[i].disk.dirty() && !self.tabs[i].disk.conflict()).collect();
         Task::batch(held.into_iter().map(|i| self.save(i, false)))
     }
 
@@ -4452,7 +4224,7 @@ impl App {
             return Task::none();
         };
         let touched = |path: &str| rename.unmoved(path).is_some() || rename.rewrites.iter().any(|rw| rw.path == path);
-        if let Some(tab) = self.tabs.iter().find(|t| t.busy() && touched(&t.path)) {
+        if let Some(tab) = self.tabs.iter().find(|t| t.disk.busy() && touched(&t.path)) {
             self.notice(format!("Save {} before undoing the rename", tab.path));
             return Task::none();
         }
@@ -4593,8 +4365,7 @@ impl App {
     /// `status` instead; see `tasks::document_status`. A note with unsaved
     /// edits is left alone.
     fn write_task(&mut self, task: TaskRef, column: Option<(Option<String>, bool)>) -> Task<Message> {
-        if self.tabs.iter().any(|t| t.path == task.path && t.busy()) {
-            self.notice(format!("Save {} first, it has unsaved changes", task.path));
+        if self.busy_note(&task.path) {
             return Task::none();
         }
         let (abs, db_path) = (self.vault.join(&task.path), self.db_path.clone());
@@ -4611,14 +4382,7 @@ impl App {
                     let today = sage_editor::today();
                     // The text the index read the line from, to merge with
                     // in case the note changed since.
-                    let base: Option<String> = sage_db::open_reader(&db_path).ok().and_then(|db| {
-                        db.query_row(
-                            "SELECT t.text FROM texts t JOIN files f ON f.id = t.file_id WHERE f.path = ?1",
-                            [&rel],
-                            |r| r.get(0),
-                        )
-                        .ok()
-                    });
+                    let base = sage_db::open_reader(&db_path).ok().and_then(|db| sage_query::notes::indexed_text(&db, &rel));
                     let base = base.as_deref();
                     if let Some(status) = status {
                         let expected = Some(raw.as_str()).filter(|s| !s.is_empty());
@@ -4654,6 +4418,39 @@ impl App {
                 .unwrap_or_else(|e| Err(e.to_string()))
             },
             move |result| Message::TaskWritten { path: path.clone(), result },
+        )
+    }
+
+    /// True, with a notice, when `path` is open with changes that are not
+    /// saved: no write may go under them.
+    fn busy_note(&mut self, path: &str) -> bool {
+        let busy = self.tabs.iter().any(|t| t.path == path && t.disk.busy());
+        if busy {
+            self.notice(format!("Save {path} first, it has unsaved changes"));
+        }
+        busy
+    }
+
+    /// Writes to notes off the UI thread with `write`, given the vault and
+    /// its backend, unless one of `notes` is open with unsaved changes. Once
+    /// written, a tab showing `notes[0]` takes the new text `write` returns,
+    /// `done` is the notice, and `open` is opened. Every write to notes a tab
+    /// may show goes through here or through `write_task`.
+    fn write_note(
+        &mut self,
+        notes: &[&str],
+        done: String,
+        open: Option<String>,
+        write: impl FnOnce(&Path, Backend) -> Result<String, String> + Send + 'static,
+    ) -> Task<Message> {
+        if notes.iter().any(|path| self.busy_note(path)) {
+            return Task::none();
+        }
+        let (vault, backend) = (self.vault.clone(), self.backend.unwrap_or(Backend::Poll));
+        let path = notes.first().map(|p| (*p).to_owned()).unwrap_or_default();
+        Task::perform(
+            async move { tokio::task::spawn_blocking(move || write(&vault, backend)).await.unwrap_or_else(|e| Err(e.to_string())) },
+            move |result| Message::Written { path: path.clone(), result, done: done.clone(), open: open.clone() },
         )
     }
 
@@ -4739,7 +4536,7 @@ impl App {
     // ---- templates ----------------------------------------------------------
 
     fn find_templates(&mut self) -> Task<Message> {
-        if !self.tabs.get(self.active).is_some_and(|t| t.loaded) {
+        if !self.tabs.get(self.active).is_some_and(|t| t.disk.loaded()) {
             self.notice("Open a note to insert a template into".into());
             return Task::none();
         }
@@ -4773,7 +4570,7 @@ impl App {
     }
 
     fn read_template(&mut self, template: String, config: TemplateConfig) -> Task<Message> {
-        let Some(tab) = self.tabs.get(self.active).filter(|t| t.loaded) else { return Task::none() };
+        let Some(tab) = self.tabs.get(self.active).filter(|t| t.disk.loaded()) else { return Task::none() };
         let target = tab.id;
         let abs = self.vault.join(&template);
         Task::perform(
@@ -4786,32 +4583,16 @@ impl App {
     /// properties go into the note's frontmatter instead, merged with those
     /// already there.
     fn insert_template(&mut self, target: u64, template: &str, config: &TemplateConfig) -> Task<Message> {
-        let Some(i) = self.tabs.iter().position(|t| t.id == target && t.loaded) else { return Task::none() };
-        if self.tabs[i].merge.is_some() {
+        let Some(i) = self.tabs.iter().position(|t| t.id == target && t.disk.loaded()) else { return Task::none() };
+        if self.tabs[i].disk.resolve().is_some() {
             self.notice(format!("Resolve the changes to {} before inserting a template", self.tabs[i].path));
             return Task::none();
         }
         let tab = &mut self.tabs[i];
         let text = sage_editor::template::expand(template, &tab.title, sage_editor::now(), config);
-        let (properties, body, _) = sage_core::split_frontmatter(&text);
-        tab.insert_at_cursor(body);
-        if let Some(properties) = properties {
-            let cursor = tab.content.cursor().position;
-            let note = tab.content.text();
-            let (current, _, old_lines) = sage_core::split_frontmatter(&note);
-            let merged = sage_editor::template::merge_properties(current, properties);
-            let block = tab.with_ending(&format!("---\n{merged}---\n"));
-            // The old block, after a byte-order mark, is replaced as one edit.
-            let bom = if note.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
-            let (position, selection) = match old_lines {
-                0 => (Position { line: 0, column: bom }, None),
-                n => (Position { line: n as usize, column: 0 }, Some(Position { line: 0, column: bom })),
-            };
-            place(&mut tab.content, Cursor { position, selection });
-            tab.content.perform(text_editor::Action::Edit(Edit::Paste(Arc::new(block.clone()))));
-            let new_lines = block.matches('\n').count();
-            tab.put_cursor((cursor.line + new_lines).saturating_sub(old_lines as usize), cursor.column);
-            tab.mark_edited();
+        let (anchor, head) = tab.selection();
+        if let Some(change) = sage_editor::template::insert(&tab.lines(), anchor, head, &text) {
+            tab.apply(change, sage_editor::undo::Kind::Other);
         }
         if i == self.active {
             self.refresh_find(false);
@@ -5023,25 +4804,13 @@ impl App {
                 move |result| Message::QuickNoteDone { result, open },
             ),
             QuickAdd::Capture { heading, format, top, create, .. } => {
-                // Like other writes, never underneath unsaved edits.
-                if self.tabs.iter().any(|t| t.path == rel && t.busy()) {
-                    self.notice(format!("Save {rel} first, it has unsaved changes"));
-                    return Task::none();
-                }
                 let format = if format.trim().is_empty() { "{{value}}".to_owned() } else { format };
                 let text = sage_editor::quick_add::fill(&format, &value, now, &config);
-                let backend = self.backend.unwrap_or(Backend::Poll);
                 let path = rel.clone();
-                Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            sage_editor::quick_add::capture_into(&vault, &rel, &text, &heading, top, create, backend)
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(e.to_string()))
-                    },
-                    move |result| Message::Captured { path: path.clone(), result },
-                )
+                self.write_note(&[&path], format!("Added to {path}"), None, move |vault, backend| {
+                    sage_editor::quick_add::capture_into(vault, &rel, &text, &heading, top, create, backend)
+                        .map_err(|e| format!("Quick Add: {e}"))
+                })
             }
         }
     }
@@ -5105,7 +4874,7 @@ impl App {
     // ---- find ---------------------------------------------------------------
 
     fn open_find(&mut self) -> Task<Message> {
-        let Some(tab) = self.tabs.get(self.active).filter(|t| t.loaded) else { return Task::none() };
+        let Some(tab) = self.tabs.get(self.active).filter(|t| t.disk.loaded()) else { return Task::none() };
         // A one-line selection is what the user wants to find.
         let selected = tab.content.selection().filter(|s| !s.is_empty() && !s.contains('\n'));
         if self.view_mode == ViewMode::Preview {
@@ -5221,7 +4990,7 @@ impl App {
     /// as `[[` does in the text. In a link property the whole text is the name.
     fn refresh_prop_completion(&mut self, entry: usize, item: Option<usize>, value: &sage_editor::properties::Value) {
         use sage_editor::properties::Value;
-        self.prop_complete = None;
+        self.props.complete = None;
         let (Some(tab), Some(reader)) = (self.tabs.get(self.active), &self.reader) else { return };
         let Some(key) = tab.property(entry).map(|e| e.key) else { return };
         let text = match (value, item) {
@@ -5229,10 +4998,9 @@ impl App {
             (Value::List { items, .. }, Some(k)) => items.get(k).cloned().unwrap_or_default(),
             _ => return,
         };
-        let link_property = is_link_property(&key);
+        let link_property = sage_editor::properties::is_link(&key);
         let ctx = if link_property {
-            let linked = text.len() >= 4 && text.starts_with("[[") && text.ends_with("]]");
-            (!linked).then(|| complete::Context {
+            (!sage_editor::properties::is_linked(&text)).then(|| complete::Context {
                 kind: complete::Kind::Link,
                 query: text.trim_start_matches('[').trim_end_matches(']').to_owned(),
                 start: 0,
@@ -5252,52 +5020,43 @@ impl App {
         if items.is_empty() {
             return;
         }
-        self.prop_complete = Some(PropCompletion { tab: tab.path.clone(), entry, item, ctx, items, selected: 0 });
+        self.props.complete = Some(PropCompletion { tab: tab.path.clone(), entry, item, ctx, items, selected: 0 });
     }
 
     /// Writes the picked suggestion (the highlighted one for `None`) into its field.
     fn accept_property(&mut self, pick: Option<usize>) {
-        use sage_editor::properties::Value;
-        let Some(c) = self.prop_complete.take() else { return };
+        let Some(c) = self.props.complete.take() else { return };
         let Some(suggestion) = c.items.get(pick.unwrap_or(c.selected)) else { return };
-        let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.loaded && t.path == c.tab) else { return };
+        let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.disk.loaded() && t.path == c.tab) else { return };
         let Some(entry) = tab.property(c.entry) else { return };
-        let write = |text: &str| {
-            if is_link_property(&entry.key) {
+        let link = sage_editor::properties::is_link(&entry.key);
+        let value = sage_editor::properties::map_text(entry.value, c.item, |text| {
+            Some(if link {
                 format!("[[{}]]", suggestion.value)
             } else {
                 let start = c.ctx.start.min(text.len());
                 format!("{}{}", &text[..start], complete::insertion(&c.ctx, &suggestion.value))
-            }
-        };
-        let value = match (entry.value, c.item) {
-            (Value::Text { text, quote }, _) => Value::Text { text: write(&text), quote },
-            (Value::List { mut items, block }, Some(k)) if k < items.len() => {
-                items[k] = write(&items[k]);
-                Value::List { items, block }
-            }
-            _ => return,
-        };
-        tab.set_property(c.entry, &value);
+            })
+        });
+        if let Some(value) = value {
+            tab.set_property(c.entry, &value);
+        }
     }
 
     /// Removes list item `item` of entry `entry` when it is empty. Whether it did.
     fn drop_empty_item(&mut self, entry: usize, item: usize) -> bool {
-        use sage_editor::properties::Value;
-        let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.loaded) else { return false };
-        let Some(Value::List { mut items, block }) = tab.property(entry).map(|e| e.value) else { return false };
-        if !items.get(item).is_some_and(|i| i.trim().is_empty()) {
+        let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.disk.loaded()) else { return false };
+        let Some(value) = tab.property(entry).and_then(|e| sage_editor::properties::without_empty_item(e.value, item)) else {
             return false;
-        }
-        items.remove(item);
-        tab.set_property(entry, &Value::List { items, block });
+        };
+        tab.set_property(entry, &value);
         true
     }
 
     /// Asks whether the first empty list item of the properties still has the
     /// focus, so that one left empty is removed, as in Obsidian.
     fn prune_check(&self) -> Task<Message> {
-        let new = if self.new_property.as_ref().is_some_and(|(_, s)| s.trim().is_empty()) {
+        let new = if self.props.new.as_ref().is_some_and(|(_, s)| s.trim().is_empty()) {
             iced::widget::operation::is_focused(iced::widget::Id::from(preview::NEW_PROPERTY)).map(Message::NewPropertyBlur)
         } else {
             Task::none()
@@ -5306,49 +5065,27 @@ impl App {
     }
 
     fn prune_items(&self) -> Task<Message> {
-        use sage_editor::properties::Value;
-        let Some(tab) = self.tabs.get(self.active).filter(|t| t.loaded) else { return Task::none() };
+        let Some(tab) = self.tabs.get(self.active).filter(|t| t.disk.loaded()) else { return Task::none() };
         let Some(lines) = tab.frontmatter_lines() else { return Task::none() };
-        for (entry, e) in sage_editor::properties::parse(&lines).into_iter().enumerate() {
-            if let Value::List { items, .. } = e.value {
-                if let Some(item) = items.iter().position(|i| i.trim().is_empty()) {
-                    return iced::widget::operation::is_focused(iced::widget::Id::from(preview::property_id(entry, item)))
-                        .map(move |focused| Message::PropertyBlur(entry, item, focused));
-                }
-            }
-        }
-        Task::none()
+        let Some((entry, item)) = sage_editor::properties::first_empty_item(&sage_editor::properties::parse(&lines)) else {
+            return Task::none();
+        };
+        iced::widget::operation::is_focused(iced::widget::Id::from(preview::property_id(entry, item)))
+            .map(move |focused| Message::PropertyBlur(entry, item, focused))
     }
 
     /// Enter in a property field: takes the suggestion shown, else turns the
     /// text of a link property into a link.
     fn submit_property(&mut self, entry: usize, item: Option<usize>) {
-        use sage_editor::properties::Value;
-        if self.prop_complete.as_ref().is_some_and(|c| c.entry == entry && c.item == item) {
+        if self.props.complete.as_ref().is_some_and(|c| c.entry == entry && c.item == item) {
             return self.accept_property(None);
         }
         if self.drop_empty_item(entry, item.unwrap_or(usize::MAX)) {
             return;
         }
-        let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.loaded) else { return };
-        let Some(current) = tab.property(entry).filter(|e| is_link_property(&e.key)) else { return };
-        let link = |text: &str| {
-            let name = text.trim();
-            let linked = name.len() >= 4 && name.starts_with("[[") && name.ends_with("]]");
-            (!name.is_empty() && !linked).then(|| format!("[[{name}]]"))
-        };
-        let value = match (current.value, item) {
-            (Value::Text { text, quote }, _) => link(&text).map(|text| Value::Text { text, quote }),
-            (Value::List { mut items, block }, Some(k)) => {
-                let linked = items.get(k).and_then(|i| link(i));
-                linked.map(|l| {
-                    items[k] = l;
-                    Value::List { items, block }
-                })
-            }
-            _ => None,
-        };
-        if let Some(value) = value {
+        let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.disk.loaded()) else { return };
+        let Some(current) = tab.property(entry).filter(|e| sage_editor::properties::is_link(&e.key)) else { return };
+        if let Some(value) = sage_editor::properties::map_text(current.value, item, sage_editor::properties::linked) {
             tab.set_property(entry, &value);
         }
     }
@@ -5361,26 +5098,20 @@ impl App {
         if cursor.position.line != c.line {
             return Task::none();
         }
-        tab.checkpoint(sage_editor::undo::Kind::Other);
-        // Select what was typed, then paste the full value over it.
-        tab.content.move_to(Cursor {
-            position: cursor.position,
-            selection: Some(Position { line: c.line, column: c.ctx.start }),
-        });
         let mut ctx = c.ctx.clone();
         if item.date {
             ctx.kind = complete::Kind::Date;
         }
+        // What was typed is replaced with the full value.
         let insert = complete::insertion(&ctx, &item.value);
-        tab.content.perform(text_editor::Action::Edit(Edit::Paste(Arc::new(insert))));
+        let (typed, at) = (Pos::new(c.line, c.ctx.start), Pos::new(c.line, cursor.position.column));
+        let mut change = edit::replace(&tab.lines(), typed, at, &insert);
         // Step past a closing bracket that was already there.
         if c.ctx.closed {
-            let skip = if matches!(c.ctx.kind, complete::Kind::Path) { 1 } else { 2 };
-            for _ in 0..skip {
-                tab.content.perform(text_editor::Action::Move(text_editor::Motion::Right));
-            }
+            change.head.col += if matches!(c.ctx.kind, complete::Kind::Path) { 1 } else { 2 };
+            change.anchor = change.head;
         }
-        tab.mark_edited();
+        tab.apply(change, sage_editor::undo::Kind::Other);
         iced::widget::operation::focus(EDITOR)
     }
 
@@ -5729,7 +5460,7 @@ impl App {
     /// under is marked. A click puts the cursor on it.
     fn outline(&self, t: Tokens) -> Element<'_, Message> {
         let quiet = |s: &'static str| -> Element<'_, Message> { container(text(s).size(13).color(t.text_2)).padding([4, 8]).into() };
-        let Some(tab) = self.tabs.get(self.active).filter(|tab| tab.loaded) else {
+        let Some(tab) = self.tabs.get(self.active).filter(|tab| tab.disk.loaded()) else {
             return quiet("Open a note to see its headings");
         };
         if tab.outline.is_empty() {
@@ -5864,7 +5595,7 @@ impl App {
             .width(Fill)
             .into();
         }
-        if !tab.loaded {
+        if !tab.disk.loaded() {
             return column![
                 self.tab_bar(t),
                 hline(t),
@@ -5872,7 +5603,7 @@ impl App {
             ]
             .into();
         }
-        if let Some(resolve) = &tab.merge {
+        if let Some(resolve) = tab.disk.resolve() {
             return column![self.tab_bar(t), hline(t), self.resolve_panel(t, tab, resolve)].width(Fill).into();
         }
 
@@ -5936,7 +5667,7 @@ impl App {
             // The properties are edited in place, not drawn read-only.
             let props = tab.islands.iter().find(|i| matches!(i.blocks.first(), Some(sage_markdown::Block::Properties(_)))).map(|i| i.lines.clone());
             let inner = if props.is_some() { tab.frontmatter_lines().unwrap_or_default() } else { Vec::new() };
-            let pending = self.prop_complete.as_ref().filter(|c| c.tab == tab.path);
+            let pending = self.props.complete.as_ref().filter(|c| c.tab == tab.path);
             let islands = tab
                 .islands
                 .iter()
@@ -5951,9 +5682,9 @@ impl App {
                                 (e, ty)
                             })
                             .collect();
-                        let editing = self.editing_prop.as_ref().filter(|(p, _)| *p == tab.path).map(|(_, e)| *e);
+                        let editing = self.props.editing.as_ref().filter(|(p, _)| *p == tab.path).map(|(_, e)| *e);
                         let template = tab.path.starts_with(&format!("{}/", self.template_config().folder));
-                        preview::property_editor(types, popup, self.type_menu, self.chip_hover, editing, template, self.new_property.as_ref().map(|(ty, s)| (*ty, s.as_str())), t)
+                        preview::property_editor(types, popup, self.props.type_menu, self.chip_hover, editing, template, self.props.new.as_ref().map(|(ty, s)| (*ty, s.as_str())), t)
                     } else if let (Some(sage_markdown::Block::Table { .. }), Some(table)) = (i.blocks.first(), tab.table_at(i.lines.start)) {
                         tables::editor(i.lines.start, &table, self.table_draft.as_ref(), t)
                     } else {
@@ -6260,7 +5991,7 @@ impl App {
         for (i, tab) in self.tabs.iter().enumerate() {
             // While the task list is showing, no tab is current.
             let active = i == self.active && (self.tasks.is_none() || tab.tasks);
-            let (label, color) = if tab.conflict {
+            let (label, color) = if tab.disk.conflict() {
                 (format!("{} !", tab.title), t.error)
             } else {
                 (tab.title.clone(), if active { t.text } else { t.text_2 })
@@ -6271,7 +6002,7 @@ impl App {
                     .padding([8, 12])
                     .style(move |_, status| theme::nav_button(t, false, status))
                     .on_press(Message::SelectTab(i)),
-                button(text(if tab.dirty { "•" } else { "×" }).size(14))
+                button(text(if tab.disk.dirty() { "•" } else { "×" }).size(14))
                     .padding([8, 8])
                     .style(move |_, status| theme::nav_button(t, false, status))
                     .on_press(Message::CloseTab(i)),
@@ -6372,7 +6103,7 @@ impl App {
             None => String::new(),
         };
         let showing_note = !self.settings_open && self.tasks.is_none() && self.view_mode != ViewMode::Preview;
-        let counts = match self.tabs.get(self.active).filter(|tab| tab.loaded && showing_note) {
+        let counts = match self.tabs.get(self.active).filter(|tab| tab.disk.loaded() && showing_note) {
             Some(tab) => match tab.content.selection().filter(|s| !s.is_empty()) {
                 Some(selected) => {
                     let (words, chars) = counts(&selected);
@@ -6878,17 +6609,7 @@ fn rename_hits(from: &str, query: &str, files: &[FileRow], reader: Option<&Conne
     } else if files.iter().any(|f| f.path == to) {
         Hit { label: format!("{to} already exists"), detail: String::new(), action: HitAction::Nothing }
     } else {
-        let notes: i64 = reader
-            .and_then(|db| {
-                db.prepare_cached(
-                    "SELECT count(DISTINCT l.src_file_id) FROM links l JOIN files f ON f.id = l.dst_file_id
-                     WHERE f.path = ?1 AND l.src_file_id <> l.dst_file_id",
-                )
-                .ok()?
-                .query_row([from], |r| r.get(0))
-                .ok()
-            })
-            .unwrap_or(0);
+        let notes = reader.map_or(0, |db| sage_query::notes::linking_notes(db, from));
         let detail = match notes {
             0 => "no links to update".to_owned(),
             1 => "updates links in 1 note".to_owned(),
@@ -7156,44 +6877,23 @@ fn windowed(
     Some(change)
 }
 
-/// Whether a note's preview and outline should wait rather than be parsed
-/// again now: only for a note slow to parse (`cost`), while typing goes on
-/// (`since_edit`), and not for longer than `PARSE_STALE` (`since_parse`).
-fn parse_waits(cost: Duration, since_edit: Duration, since_parse: Duration) -> bool {
-    cost > PARSE_FAST && since_edit < PARSE_SETTLE && since_parse < PARSE_STALE
+
+/// Closes the task notes that `targets`, link targets written in the note
+/// `from`, name, resolved as every link is. A target that is no task note is
+/// left alone, as is a note that fails to write: the checkbox has been
+/// checked either way. Returns the vault paths of the notes closed.
+fn close_linked_notes(db_path: &Path, vault: &Path, from: &str, targets: &[String], backend: Backend) -> Vec<String> {
+    let Ok(db) = sage_db::open_reader(db_path) else { return Vec::new() };
+    targets
+        .iter()
+        .filter_map(|target| sage_query::notes::task_document(&db, target, from))
+        .filter(|path| sage_editor::tasks::close_document(&vault.join(path), backend) == Ok(true))
+        .collect()
 }
 
 /// The active tab once the tabs for which `removed` holds are closed: the
 /// same note if it stays open, else the one that takes its place, else the
 /// last. Closing a tab to the left of the active one must not switch notes.
-/// Closes the task notes that `targets`, link targets written in the note
-/// `from`, name. A target that is no task note is left alone, as is a note
-/// that fails to write: the checkbox has been checked either way. Returns the
-/// vault paths of the notes closed.
-fn close_linked_notes(db_path: &Path, vault: &Path, from: &str, targets: &[String], backend: Backend) -> Vec<String> {
-    let Ok(db) = sage_db::open_reader(db_path) else { return Vec::new() };
-    let mut closed = Vec::new();
-    for target in targets {
-        let full = sage_core::target_key(target, from);
-        let name = sage_core::name_key(target);
-        let found: Option<String> = db
-            .query_row(
-                "SELECT f.path FROM files f JOIN v_documents d ON d.id = f.id
-                 WHERE d.type = 'task' AND (f.name_key = ?1 OR f.id_key = ?1)
-                   AND (?2 = ?1 OR lower(f.path) LIKE '%' || ?2 || '.md')",
-                [&name, &full],
-                |r| r.get(0),
-            )
-            .ok();
-        if let Some(path) = found {
-            if sage_editor::tasks::close_document(&vault.join(&path), backend) == Ok(true) {
-                closed.push(path);
-            }
-        }
-    }
-    closed
-}
-
 fn active_after<T>(active: usize, tabs: &[T], removed: impl Fn(&T) -> bool) -> usize {
     let before = tabs.iter().take(active).filter(|t| removed(t)).count();
     let left = tabs.iter().filter(|t| !removed(t)).count();
@@ -7465,10 +7165,27 @@ fn function_key(named: Named) -> Option<u8> {
 mod tests {
     use super::sanitize_note_name as s;
     use super::{
-        active_after, folder_lists, frontmatter_in, move_hits, new_folder_hits, palette_fts, parse_waits, place, windowed, with_ending, FileRow,
-        HitAction,
+        active_after, folder_lists, frontmatter_in, move_hits, new_folder_hits, palette_fts, place, windowed, with_ending, FileRow,
+        Escaped, HitAction, PropertyEdit,
     };
     use sage_editor::edit::{self, Format, Pos};
+
+    #[test]
+    fn escape_closes_the_innermost_property_editor_first() {
+        let mut props = PropertyEdit {
+            new: Some((sage_editor::properties::PropType::Text, String::new())),
+            editing: Some(("n.md".into(), 0)),
+            ..PropertyEdit::default()
+        };
+        // The palette's own Esc comes first.
+        assert!(!props.takes_escape(true));
+        assert_eq!(props.escape(true), None);
+        assert!(props.takes_escape(false));
+        assert_eq!(props.escape(false), Some(Escaped::NewProperty));
+        assert_eq!(props.escape(false), Some(Escaped::Editing));
+        assert_eq!(props.escape(false), None);
+        assert!(!props.takes_escape(false));
+    }
     use iced::widget::text_editor::{Content, Cursor, Position};
 
     #[test]
@@ -7505,16 +7222,6 @@ mod tests {
         let mut content = Content::with_text("one two three");
         place(&mut content, Cursor { position: at(7), selection: Some(at(4)) });
         assert_eq!(content.selection().as_deref(), Some("two"));
-    }
-    use std::time::Duration;
-
-    #[test]
-    fn only_slow_notes_wait_to_parse_and_never_long() {
-        let ms = Duration::from_millis;
-        assert!(!parse_waits(ms(2), ms(0), ms(0)), "a short note parses on every key");
-        assert!(parse_waits(ms(17), ms(100), ms(300)), "a long one waits while typing goes on");
-        assert!(!parse_waits(ms(17), ms(300), ms(300)), "until typing pauses");
-        assert!(!parse_waits(ms(17), ms(100), ms(800)), "or it has waited long enough");
     }
 
     #[test]

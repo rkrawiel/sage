@@ -5,6 +5,13 @@
 //! Columns are byte offsets within a line, matching iced's editor cursor. Each
 //! command returns a [`Change`]: the lines it replaces, their new text, and
 //! where the cursor and selection go.
+//!
+//! Every edit the app makes to an open note, not only these commands, is
+//! built as a `Change` ([`replace_lines`], [`replace`], [`insert_body`],
+//! [`between`]), so the cursor arithmetic lives here and is tested here; the
+//! UI only applies it.
+
+use std::ops::Range;
 
 /// A place in the text: a line and a byte column in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -444,6 +451,100 @@ pub fn backspace(lines: &[String], at: Pos) -> Option<Change> {
     Some(Change { first: at.line, last: at.line, text, anchor: Pos::new(at.line, col), head: Pos::new(at.line, col) })
 }
 
+impl Change {
+    /// `lines` with the change made: what the editor shows after it.
+    pub fn apply_to(&self, lines: &[String]) -> Vec<String> {
+        let mut out = lines[..self.first].to_vec();
+        out.extend(self.text.split('\n').map(str::to_owned));
+        out.extend_from_slice(&lines[(self.last + 1).min(lines.len())..]);
+        out
+    }
+}
+
+/// Lines `range` become `new`, keeping the cursor on the same text. An empty
+/// range inserts before `range.start`; an empty `new` deletes. A cursor after
+/// the range moves with its line; one inside stays on its line while that
+/// line is still there, and otherwise goes to the start of the line after.
+pub fn replace_lines(lines: &[String], range: Range<usize>, new: &[String], cursor: Pos) -> Change {
+    let head = if cursor.line < range.start {
+        cursor
+    } else if cursor.line >= range.end {
+        Pos::new(cursor.line + new.len() - range.len(), cursor.col)
+    } else if let Some(line) = new.get(cursor.line - range.start) {
+        Pos::new(cursor.line, clamp_col(line, cursor.col))
+    } else {
+        Pos::new(range.start + new.len(), 0)
+    };
+    spanning(lines, range, new, head)
+}
+
+/// The selection from `anchor` to `head` replaced with `text`, which may
+/// hold line breaks; the cursor ends after it.
+pub fn replace(lines: &[String], anchor: Pos, head: Pos, text: &str) -> Change {
+    let (start, end) = ordered(anchor, head);
+    let block = Block::new(lines, start.line, end.line);
+    let (from, to) = (block.offset(start), block.offset(end));
+    let joined = format!("{}{text}{}", &block.text[..from], &block.text[to..]);
+    let at = from + text.len();
+    block.change(joined, at, at)
+}
+
+/// Inserts `text` at the cursor, replacing the selection, but never into the
+/// frontmatter: a cursor there goes to the start of the first line after it.
+pub fn insert_body(lines: &[String], anchor: Pos, head: Pos, text: &str) -> Change {
+    let fm_lines = sage_core::split_frontmatter(&lines.join("\n")).2 as usize;
+    let last = lines.len().saturating_sub(1);
+    if head.line < fm_lines || anchor.line < fm_lines {
+        let at = Pos::new(fm_lines.min(last), if fm_lines > last { lines[last].len() } else { 0 });
+        // A note that is nothing but frontmatter gets the text on a line of its own.
+        let text = if fm_lines > last { format!("\n{text}") } else { text.to_owned() };
+        return replace(lines, at, at, &text);
+    }
+    replace(lines, anchor, head, text)
+}
+
+/// The change that turns `old` into `new`, covering only the lines between
+/// what they have in common at the start and at the end, with the cursor at
+/// `head`. `None` when they are the same.
+pub fn between(old: &[String], new: &[String], head: Pos) -> Option<Change> {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let room = old.len().min(new.len()) - prefix;
+    let suffix = old.iter().rev().zip(new.iter().rev()).take(room).take_while(|(a, b)| a == b).count();
+    if prefix == old.len() && old.len() == new.len() {
+        return None;
+    }
+    Some(spanning(old, prefix..old.len() - suffix, &new[prefix..new.len() - suffix], head))
+}
+
+/// A [`Change`] for lines `range` becoming `new`. A change always replaces at
+/// least one line with at least one, so an insertion or a deletion takes in
+/// the line after it, or before it at the end of the note.
+fn spanning(lines: &[String], range: Range<usize>, new: &[String], head: Pos) -> Change {
+    let (first, last, text) = if !range.is_empty() && !new.is_empty() {
+        (range.start, range.end - 1, new.join("\n"))
+    } else if range.end < lines.len() {
+        let mut all = new.to_vec();
+        all.push(lines[range.end].clone());
+        (range.start, range.end, all.join("\n"))
+    } else if range.start > 0 {
+        let mut all = vec![lines[range.start - 1].clone()];
+        all.extend_from_slice(new);
+        (range.start - 1, range.end.max(range.start) - 1, all.join("\n"))
+    } else {
+        (0, lines.len().saturating_sub(1), new.join("\n"))
+    };
+    Change { first, last, text, anchor: head, head }
+}
+
+/// `col` within `line` and on a character boundary.
+fn clamp_col(line: &str, col: usize) -> usize {
+    let mut col = col.min(line.len());
+    while !line.is_char_boundary(col) {
+        col -= 1;
+    }
+    col
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -644,5 +745,69 @@ mod tests {
         assert_eq!(gone("**|**").unwrap(), "|");
         assert_eq!(gone("`|`").unwrap(), "|");
         assert_eq!(gone("(x|)"), None);
+    }
+
+    fn lines(text: &str) -> Vec<String> {
+        text.split('\n').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn replaced_lines_keep_the_cursor_on_its_text() {
+        let note = lines("a\nb\nc\nd");
+        // Two lines become three: a cursor below moves down one.
+        let c = replace_lines(&note, 1..3, &lines("x\ny\nz"), Pos::new(3, 1));
+        assert_eq!(show(&note, &c), "a\nx\ny\nz\nd|");
+        // A cursor inside stays on its line, clamped to its new length.
+        let c = replace_lines(&note, 1..3, &lines("xyz\n"), Pos::new(1, 1));
+        assert_eq!(show(&note, &c), "a\nx|yz\n\nd");
+        // Above the range, nothing moves.
+        assert_eq!(replace_lines(&note, 2..3, &lines("q"), Pos::new(0, 1)).head, Pos::new(0, 1));
+    }
+
+    #[test]
+    fn lines_are_inserted_and_deleted() {
+        let note = lines("---\na: 1\n---\nbody");
+        // An insertion before the closing fence moves a cursor on the fence down.
+        let c = replace_lines(&note, 2..2, &lines("b:"), Pos::new(2, 0));
+        assert_eq!(show(&note, &c), "---\na: 1\nb:\n|---\nbody");
+        // A deletion sends a cursor inside to the start of the line after.
+        let c = replace_lines(&note, 1..2, &[], Pos::new(1, 3));
+        assert_eq!(show(&note, &c), "---\n|---\nbody");
+        // At the end of the note, the line before is taken in instead.
+        let c = replace_lines(&note, 4..4, &lines("more"), Pos::new(0, 0));
+        assert_eq!(c.apply_to(&note), lines("---\na: 1\n---\nbody\nmore"));
+        let c = replace_lines(&note, 3..4, &[], Pos::new(0, 0));
+        assert_eq!(c.apply_to(&note), lines("---\na: 1\n---"));
+    }
+
+    #[test]
+    fn a_replacement_ends_after_the_new_text() {
+        let (note, a, h) = parse("one {two} three");
+        assert_eq!(show(&note, &replace(&note, a, h, "2\n2")), "one 2\n2| three");
+        let (note, a, h) = parse("café|");
+        assert_eq!(show(&note, &replace(&note, a, h, "!")), "café!|");
+    }
+
+    #[test]
+    fn body_text_never_goes_into_the_frontmatter() {
+        let (note, a, h) = parse("---\nt|ags: x\n---\nbody");
+        assert_eq!(show(&note, &insert_body(&note, a, h, "![[a.png]]")), "---\ntags: x\n---\n![[a.png]]|body");
+        let (note, a, h) = parse("---\nt|ags: x\n---");
+        assert_eq!(show(&note, &insert_body(&note, a, h, "x")), "---\ntags: x\n---\nx|");
+        let (note, a, h) = parse("bo|dy");
+        assert_eq!(show(&note, &insert_body(&note, a, h, "x")), "box|dy");
+    }
+
+    #[test]
+    fn between_covers_only_what_differs() {
+        let old = lines("a\nb\nc\nd");
+        assert_eq!(between(&old, &old, Pos::new(0, 0)), None);
+        let new = lines("a\nB\nc\nd");
+        let c = between(&old, &new, Pos::new(1, 1)).unwrap();
+        assert_eq!((c.first, c.last, c.text.as_str()), (1, 1, "B"));
+        for new in ["x\na\nb\nc\nd", "a\nb\nc\nd\nx", "a\nd", "b\nc\nd", "a\nb\nc", "z"] {
+            let new = lines(new);
+            assert_eq!(between(&old, &new, Pos::new(0, 0)).unwrap().apply_to(&old), new);
+        }
     }
 }

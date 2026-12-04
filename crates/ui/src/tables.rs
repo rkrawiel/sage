@@ -8,7 +8,6 @@ use crate::{Message, Tab};
 use iced::widget::{button, column, container, row, space, text, text_input, Id};
 use iced::{Element, Length};
 use sage_editor::table::{self, Align, Table};
-use std::sync::Arc;
 
 /// A change to the table that starts on a line of the note.
 #[derive(Debug, Clone)]
@@ -65,25 +64,9 @@ impl Tab {
         if new == rest {
             return;
         }
-        let last = start + count - 1;
-        let Some(end) = self.content.line(last).map(|l| l.text.len()) else { return };
-        self.checkpoint(if typing { sage_editor::undo::Kind::Typing } else { sage_editor::undo::Kind::Other });
-        let cursor = self.content.cursor().position;
-        self.content.move_to(iced::widget::text_editor::Cursor {
-            position: iced::widget::text_editor::Position { line: last, column: end },
-            selection: Some(iced::widget::text_editor::Position { line: start, column: 0 }),
-        });
-        let text = self.with_ending(&new.join("\n"));
-        self.content.perform(iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(Arc::new(text))));
-        let (line, column) = if cursor.line > last {
-            ((cursor.line + new.len()).saturating_sub(count), cursor.column)
-        } else if cursor.line >= start {
-            (start, 0)
-        } else {
-            (cursor.line, cursor.column)
-        };
-        self.put_cursor(line, column);
-        self.mark_edited();
+        let kind = if typing { sage_editor::undo::Kind::Typing } else { sage_editor::undo::Kind::Other };
+        let cursor = self.selection().1;
+        self.apply(sage_editor::edit::replace_lines(&self.lines(), start..start + count, &new, cursor), kind);
     }
 }
 

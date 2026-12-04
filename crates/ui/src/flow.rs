@@ -2,8 +2,9 @@
 //! the weekly review: which step comes after which, and the writes at the end.
 //!
 //! The text logic is in `sage_editor::log` and `sage_editor::import`. Every
-//! write goes through a guarded save in a blocking task and comes back as a
-//! `Message::Written`; a note with unsaved edits in a tab is never written.
+//! write goes through `App::write_note`, which refuses a note with unsaved
+//! edits in a tab, writes off the UI thread and comes back as a
+//! `Message::Written` that open tabs follow.
 
 use super::*;
 use sage_editor::log::{self, Triage};
@@ -139,15 +140,6 @@ impl App {
         iced::widget::operation::focus(PALETTE_INPUT)
     }
 
-    /// True, with a notice, when `path` is open with changes that are not saved.
-    fn busy_note(&mut self, path: &str) -> bool {
-        let busy = self.tabs.iter().any(|t| t.path == path && t.busy());
-        if busy {
-            self.notice(format!("Save {path} first, it has unsaved changes"));
-        }
-        busy
-    }
-
     pub(super) fn flow_step(&mut self, step: Step, mode: PaletteMode, query: String) -> Task<Message> {
         match (step, mode) {
             (Step::Pick(path), PaletteMode::Project(then)) => match then {
@@ -170,7 +162,7 @@ impl App {
 
     /// Log to the project open in the active tab, else ask which.
     pub(super) fn start_log(&mut self) -> Task<Message> {
-        let active = self.tabs.get(self.active).filter(|t| t.loaded).map(|t| t.path.clone());
+        let active = self.tabs.get(self.active).filter(|t| t.disk.loaded()).map(|t| t.path.clone());
         if let Some(path) = active.filter(|p| self.kind_notes(true).iter().any(|(_, project)| project == p)) {
             return self.open_flow(PaletteMode::LogEntry { project: path, source: None }, String::new());
         }
@@ -181,45 +173,30 @@ impl App {
     /// line it came from, if any, as filed with a link to the project.
     fn write_log(&mut self, project: String, source: Option<Line>, query: String) -> Task<Message> {
         let (kind, text) = log::split_kind(&query);
-        if text.is_empty() || self.busy_note(&project) || source.as_ref().is_some_and(|s| self.busy_note(&s.path)) {
+        if text.is_empty() {
             return Task::none();
         }
         let entry = log::entry(&sage_editor::today(), kind, &text);
-        let (vault, backend) = (self.vault.clone(), self.backend.unwrap_or(Backend::Poll));
         let (target, name, done) = (project.clone(), file_stem(&project).to_owned(), format!("Logged to {project}"));
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let updated = quick_add::capture_into(&vault, &project, &entry, log::LOG_HEADING, false, false, backend)?;
-                    if let Some(s) = source {
-                        log::rewrite_line(&vault, &s.path, s.line, &s.raw, &log::filed(&s.raw, &name), backend)?;
-                    }
-                    Ok(updated)
-                })
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()))
-            },
-            move |result| Message::Written { path: target.clone(), result, done: done.clone(), open: None },
-        )
+        let source_path = source.as_ref().map(|s| s.path.clone());
+        let notes: Vec<&str> = std::iter::once(target.as_str()).chain(source_path.as_deref()).collect();
+        self.write_note(&notes, done, None, move |vault, backend| {
+            let updated = quick_add::capture_into(vault, &project, &entry, log::LOG_HEADING, false, false, backend)?;
+            if let Some(s) = source {
+                log::rewrite_line(vault, &s.path, s.line, &s.raw, &log::filed(&s.raw, &name), backend)?;
+            }
+            Ok(updated)
+        })
     }
 
     /// Replaces a loose line with a task, linked to `person` if given.
     fn make_task(&mut self, line: Line, how: Triage, person: Option<String>) -> Task<Message> {
-        if self.busy_note(&line.path) {
-            return Task::none();
-        }
         let indent = &line.raw[..line.raw.len() - line.raw.trim_start().len()];
         let new = format!("{indent}{}", log::as_task(&line.text, how, person.as_deref(), &sage_editor::today()));
-        let (vault, backend) = (self.vault.clone(), self.backend.unwrap_or(Backend::Poll));
-        let (path, done) = (line.path.clone(), "Made a task of the line".to_owned());
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || log::rewrite_line(&vault, &line.path, line.line, &line.raw, &new, backend))
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()))
-            },
-            move |result| Message::Written { path: path.clone(), result, done: done.clone(), open: None },
-        )
+        let path = line.path.clone();
+        self.write_note(&[&path], "Made a task of the line".to_owned(), None, move |vault, backend| {
+            log::rewrite_line(vault, &line.path, line.line, &line.raw, &new, backend)
+        })
     }
 
     /// Reads today's daily note for the lines nobody has sorted.
@@ -288,34 +265,22 @@ impl App {
         let note = log::event_note(&imported.date, imported.kind, &title, file_stem(&project), &imported.people, &body);
         let links: String = imported.people.iter().map(|p| format!(" [[{p}]]")).collect();
         let entry = log::entry(&imported.date, imported.kind, &format!("[[{stem}]]{links}"));
-        let (vault, backend) = (self.vault.clone(), self.backend.unwrap_or(Backend::Poll));
         let (target, done, open) = (project.clone(), format!("Imported {rel}, with {} actions", imported.tasks.len()), rel.clone());
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    if !log::create_exclusive(&vault, &rel, &note)? {
-                        return Err(format!("{rel} exists already"));
-                    }
-                    quick_add::capture_into(&vault, &project, &entry, log::LOG_HEADING, false, false, backend)
-                })
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()))
-            },
-            move |result| Message::Written { path: target.clone(), result, done: done.clone(), open: Some(open.clone()) },
-        )
+        self.write_note(&[&target], done, Some(open), move |vault, backend| {
+            if !log::create_exclusive(vault, &rel, &note)? {
+                return Err(format!("{rel} exists already"));
+            }
+            quick_add::capture_into(vault, &project, &entry, log::LOG_HEADING, false, false, backend)
+        })
     }
 
     /// Turns the log line under the cursor into an event note, leaving a link
     /// to it in the line.
     pub(super) fn promote_log(&mut self) -> Task<Message> {
-        let Some(tab) = self.tabs.get(self.active).filter(|t| t.loaded) else { return Task::none() };
-        let (path, busy) = (tab.path.clone(), tab.busy());
+        let Some(tab) = self.tabs.get(self.active).filter(|t| t.disk.loaded()) else { return Task::none() };
+        let path = tab.path.clone();
         let line = tab.content.cursor().position.line;
         let raw = tab.content.line(line).map(|l| l.text.into_owned()).unwrap_or_default();
-        if busy {
-            self.notice(format!("Save {path} first, it has unsaved changes"));
-            return Task::none();
-        }
         let Some(entry) = log::parse_entry(&raw) else {
             self.notice("Put the cursor on a log line, such as - 2026-11-26 #meeting Kick-off".into());
             return Task::none();
@@ -339,21 +304,13 @@ impl App {
         let indent = &raw[..raw.len() - raw.trim_start().len()];
         let extra = if in_project { String::new() } else { format!(" [[{project}]]") };
         let new = format!("{indent}- {date} #{} [[{stem}]]{extra}", entry.kind);
-        let (vault, backend) = (self.vault.clone(), self.backend.unwrap_or(Backend::Poll));
         let (target, done, open) = (path.clone(), format!("Made {rel} from the line"), rel.clone());
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    if !log::create_exclusive(&vault, &rel, &note)? {
-                        return Err(format!("{rel} exists already"));
-                    }
-                    log::rewrite_line(&vault, &path, line, &raw, &new, backend)
-                })
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()))
-            },
-            move |result| Message::Written { path: target.clone(), result, done: done.clone(), open: Some(open.clone()) },
-        )
+        self.write_note(&[&target], done, Some(open), move |vault, backend| {
+            if !log::create_exclusive(vault, &rel, &note)? {
+                return Err(format!("{rel} exists already"));
+            }
+            log::rewrite_line(vault, &path, line, &raw, &new, backend)
+        })
     }
 
     /// Opens this week's review, making it first from the week's log entries.
@@ -364,27 +321,20 @@ impl App {
         if self.files.iter().any(|f| f.path == rel) {
             return self.open(rel);
         }
-        let (vault, db_path) = (self.vault.clone(), self.db_path.clone());
+        let db_path = self.db_path.clone();
         let (target, open, done) = (rel.clone(), rel.clone(), format!("Made {rel}"));
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    // The week's entries come with the text of every note that
-                    // has any: read on a connection of its own, off the UI thread.
-                    let activity: Vec<String> = sage_db::open_reader(&db_path)
-                        .ok()
-                        .and_then(|db| timeline::since(&db, &from).ok())
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|e| format!("{} {}: {} — [[{}]]", e.date, e.kind, e.text, file_stem(&e.path)))
-                        .collect();
-                    let note = log::review_note(&label, &activity);
-                    log::create_exclusive(&vault, &rel, &note).map(|_| String::new())
-                })
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()))
-            },
-            move |result| Message::Written { path: target.clone(), result, done: done.clone(), open: Some(open.clone()) },
-        )
+        self.write_note(&[&target], done, Some(open), move |vault, _| {
+            // The week's entries come with the text of every note that
+            // has any: read on a connection of its own, off the UI thread.
+            let activity: Vec<String> = sage_db::open_reader(&db_path)
+                .ok()
+                .and_then(|db| timeline::since(&db, &from).ok())
+                .unwrap_or_default()
+                .iter()
+                .map(|e| format!("{} {}: {} — [[{}]]", e.date, e.kind, e.text, file_stem(&e.path)))
+                .collect();
+            let note = log::review_note(&label, &activity);
+            log::create_exclusive(vault, &rel, &note).map(|_| String::new())
+        })
     }
 }

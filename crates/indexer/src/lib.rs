@@ -16,7 +16,7 @@
 use anyhow::{Context, Result};
 use sage_core::{link_key, name_key, FmValue, ParsedNote};
 use sage_watcher::Backend;
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -475,7 +475,7 @@ impl Indexer {
         }
 
         for (n, chunk) in dirty.chunks(BATCH).enumerate() {
-            let tx = self.conn.transaction()?;
+            let tx = begin(&mut self.conn)?;
             for seen in chunk {
                 let prev = self.known.get(&seen.rel).copied();
                 // Do not trust an mtime that is still "now": store 0 so the next
@@ -641,7 +641,7 @@ impl Indexer {
             }
         }
 
-        let tx = self.conn.transaction()?;
+        let tx = begin(&mut self.conn)?;
         for path in missing.iter().filter(|path| !renamed.contains(*path)) {
             if let Some(stamp) = self.known.remove(path) {
                 // Child rows cascade; links pointing here fall back to unresolved.
@@ -834,6 +834,14 @@ fn write_note(tx: &Transaction, id: i64, rel: &str, title: &str, note: &ParsedNo
     tx.prepare_cached("INSERT INTO fts (rowid, title, body, tags, path) VALUES (?1, ?2, ?3, ?4, ?5)")?
         .execute(params![id, title, note.body, tags, rel])?;
     Ok(())
+}
+
+/// Starts a write transaction that holds the write lock from its first
+/// statement. A deferred one reads first, and if another writer committed
+/// meanwhile it fails at once with "database is locked" instead of waiting out
+/// the busy timeout: a second Sage on the same vault made that happen on every save.
+fn begin(conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+    conn.transaction_with_behavior(TransactionBehavior::Immediate)
 }
 
 /// What the `files` table holds, as the in-memory mirror.
@@ -1381,5 +1389,35 @@ reminder: 2026-12-03 08:00
         assert_eq!(count(&ix, "SELECT length(text) FROM texts t JOIN files f ON f.id = t.file_id WHERE f.path = 'Log.md'"), 0);
         assert!(errors.iter().any(|e| e.starts_with("Log.md is over 10 MB")), "{errors:?}");
         assert_ne!(ix.known["Later.md"].mtime_ns, 0, "a future time is stored, so the next pass does not read it again");
+    }
+
+    #[test]
+    fn a_second_writer_on_the_same_index_waits_instead_of_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let vault = vault.canonicalize().unwrap();
+        let db = dir.path().join("index.db");
+        drop(Indexer::open(vault.clone(), &db).unwrap());
+        // Two Sage windows on one vault: both index every save at once.
+        let writers: Vec<_> = (0..2)
+            .map(|w| {
+                let (vault, db) = (vault.clone(), db.clone());
+                std::thread::spawn(move || {
+                    let mut ix = Indexer::open(vault.clone(), &db).unwrap();
+                    let mut errors = Vec::new();
+                    for n in 0..150 {
+                        fs::write(vault.join(format!("W{w}.md")), format!("- item {n}
+")).unwrap();
+                        if let Err(e) = ix.reconcile(&mut |_| {}) {
+                            errors.push(format!("{e:#}"));
+                        }
+                    }
+                    errors
+                })
+            })
+            .collect();
+        let errors: Vec<String> = writers.into_iter().flat_map(|w| w.join().unwrap()).collect();
+        assert!(errors.is_empty(), "{errors:?}");
     }
 }

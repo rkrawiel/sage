@@ -1,5 +1,6 @@
 //! New tasks, from the new-task form: a checkbox line in the Tasks plugin
-//! format for the note being edited, or a task document of its own.
+//! format for the note being edited, or a task document of its own. A plain
+//! list item under the cursor can become the task line in its place.
 
 use chrono::{Days, NaiveDate, NaiveTime};
 use std::collections::HashSet;
@@ -68,6 +69,58 @@ pub fn task_line(title: &str, due: Option<&str>, remind: Option<&str>) -> Result
         line.push_str(&format!(" (@{remind})"));
     }
     Ok(line)
+}
+
+/// A plain list item that the new-task form can turn into a task line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bullet<'a> {
+    /// Everything before the item's text: indentation, `>` quote marks, the
+    /// marker (`-`, `*`, `+`, `1.` or `1)`) and the one space or tab after it.
+    pub lead: &'a str,
+    /// The item's text, trimmed; empty for a bare `- `.
+    pub text: &'a str,
+}
+
+/// Reads `line` as a plain list item: `- buy milk`, `  * buy milk`,
+/// `> 1. buy milk`. Not a task (`- [ ] …`, `- [x] …`), not a thematic break
+/// (`- - -`) and not a marker without the space after it. Numbered items count
+/// too, because the scanner and the Tasks plugin both read `1. [ ] …` as a task.
+/// A trailing `\r` is ignored.
+pub fn plain_bullet(line: &str) -> Option<Bullet<'_>> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let rest = line.trim_start_matches(|c: char| c.is_whitespace() || c == '>');
+    let indent = line.len() - rest.len();
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let marker = match rest.as_bytes().get(digits) {
+        Some(b'-' | b'*' | b'+') if digits == 0 => 1,
+        Some(b'.' | b')') if (1..=9).contains(&digits) => digits + 1,
+        _ => return None,
+    };
+    let space = rest[marker..].chars().next().filter(|c| *c == ' ' || *c == '\t')?;
+    let lead = &line[..indent + marker + space.len_utf8()];
+    let text = line[lead.len()..].trim();
+    // `- - -` and `* * *` are rules, not items.
+    let rule: String = rest.chars().filter(|c| !c.is_whitespace()).collect();
+    if rule.len() >= 3 && ['-', '*', '_'].into_iter().any(|m| rule.chars().all(|c| c == m)) {
+        return None;
+    }
+    // A checkbox, `[ ]` or `[x]` or any other state, makes it a task already.
+    let mut chars = text.chars();
+    if chars.next() == Some('[') && chars.next().is_some() && chars.next() == Some(']') && chars.next().is_none_or(char::is_whitespace) {
+        return None;
+    }
+    Some(Bullet { lead, text })
+}
+
+/// The task line that replaces the plain list item `line`: `task` (as
+/// [`task_line`] builds it, `- [ ] …`) with the item's indentation, quote
+/// marks and marker kept, and its `\r` if it had one. `None` when `line` is
+/// not a plain list item.
+pub fn task_from_bullet(line: &str, task: &str) -> Option<String> {
+    let bullet = plain_bullet(line)?;
+    let checkbox = task.strip_prefix("- ").unwrap_or(task);
+    let cr = if line.ends_with('\r') { "\r" } else { "" };
+    Some(format!("{}{checkbox}{cr}", bullet.lead))
 }
 
 /// The text of a new task document.
@@ -165,6 +218,53 @@ mod tests {
         assert_eq!(read("2026-12-01 07:00", Some("2026-11-30")), Ok(Some("2026-12-01 07:00".into())));
         for bad in ["25:00", "soon", "tomorrow noon", "a b c"] {
             assert!(read(bad, None).unwrap_err().contains("not a reminder"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn plain_bullets_are_read_with_their_lead_and_text() {
+        let read = |line| plain_bullet(line).map(|b| (b.lead, b.text));
+        assert_eq!(read("- buy milk"), Some(("- ", "buy milk")));
+        assert_eq!(read("* buy milk  "), Some(("* ", "buy milk")));
+        assert_eq!(read("+ buy milk"), Some(("+ ", "buy milk")));
+        assert_eq!(read("    - nested"), Some(("    - ", "nested")));
+        assert_eq!(read("\t-\ttabbed"), Some(("\t-\t", "tabbed")));
+        assert_eq!(read("> - quoted"), Some(("> - ", "quoted")));
+        assert_eq!(read("1. first"), Some(("1. ", "first")));
+        assert_eq!(read("  12) twelfth"), Some(("  12) ", "twelfth")));
+        assert_eq!(read("- kupić mleko 🥛\r"), Some(("- ", "kupić mleko 🥛")), "CRLF and Unicode");
+        assert_eq!(read("- "), Some(("- ", "")), "an empty item");
+        assert_eq!(read("-   "), Some(("- ", "")));
+        assert_eq!(read("- [link](https://x.org)"), Some(("- ", "[link](https://x.org)")), "brackets that are not a checkbox");
+        assert_eq!(read("- [ab] x"), Some(("- ", "[ab] x")));
+
+        for not in [
+            "- [ ] a task", "- [x] done", "  * [/] doing", "1. [ ] numbered task", "- [ ]", "- [-]\r",
+            "-", "-item", "1.", "1.item", "1234567890. too long", "a. letter", "plain text", "", "   ", "> quote",
+            "- - -", "* * *", "***", "---",
+        ] {
+            assert_eq!(plain_bullet(not), None, "{not:?}");
+        }
+    }
+
+    #[test]
+    fn bullets_become_task_lines_in_place() {
+        let task = task_line("buy milk", Some("2026-11-30"), None).unwrap();
+        let swap = |line| task_from_bullet(line, &task);
+        assert_eq!(swap("- buy milk").unwrap(), "- [ ] buy milk #task 📅 2026-11-30");
+        assert_eq!(swap("  * buy milk").unwrap(), "  * [ ] buy milk #task 📅 2026-11-30", "indent and marker kept");
+        assert_eq!(swap("+ buy milk").unwrap(), "+ [ ] buy milk #task 📅 2026-11-30");
+        assert_eq!(swap("> 3. buy milk\r").unwrap(), "> 3. [ ] buy milk #task 📅 2026-11-30\r", "its CR stays");
+        assert_eq!(swap("- ").unwrap(), "- [ ] buy milk #task 📅 2026-11-30");
+        assert_eq!(swap("- [ ] already"), None);
+        assert_eq!(swap("prose"), None);
+
+        // The scanner reads every result as an open task with the due date.
+        for line in ["- x", "    * x", "+ x", "> - x", "1. x", "2) x"] {
+            let text = swap(line).unwrap();
+            let tasks = sage_core::parse(&text).tasks;
+            assert_eq!(tasks.len(), 1, "{text:?}");
+            assert_eq!((tasks[0].state, tasks[0].due.as_deref()), (' ', Some("2026-11-30")), "{text:?}");
         }
     }
 

@@ -55,7 +55,7 @@ impl App {
     /// Starts Sage on `vault` and closes this window, unless a note still
     /// has edits that are not on disk.
     pub(crate) fn switch_vault(&mut self, vault: PathBuf) -> Task<Message> {
-        let unsaved: Vec<String> = self.tabs.iter().filter(|t| t.busy()).map(|t| t.title.clone()).collect();
+        let unsaved: Vec<String> = self.tabs.iter().filter(|t| t.disk.busy()).map(|t| t.title.clone()).collect();
         if let Some(notice) = blocked(&unsaved) {
             self.notice(notice);
             return Task::none();
@@ -74,7 +74,7 @@ impl App {
     /// The titles of notes whose disk text changed under unsaved edits: they
     /// cannot be saved until the conflict is resolved.
     fn conflicts(&self) -> Vec<String> {
-        self.tabs.iter().filter(|t| t.conflict).map(|t| t.title.clone()).collect()
+        self.tabs.iter().filter(|t| t.disk.conflict()).map(|t| t.title.clone()).collect()
     }
 }
 

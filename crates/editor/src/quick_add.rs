@@ -5,7 +5,7 @@
 //! formats, `{{title}}`) and `{{value}}`, which is asked for when the entry
 //! runs.
 
-use crate::save_guarded;
+use crate::write_note;
 use crate::template::{self, Config};
 use chrono::NaiveDateTime;
 use sage_watcher::Backend;
@@ -70,21 +70,7 @@ pub fn capture_into(
     create: bool,
     backend: Backend,
 ) -> Result<String, String> {
-    let abs = vault.join(rel);
-    let text = match std::fs::read_to_string(&abs) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
-            if let Some(parent) = abs.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            String::new()
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(format!("{rel} does not exist")),
-        Err(e) => return Err(format!("{rel}: {e}")),
-    };
-    let updated = capture(&text, insertion, heading, top);
-    save_guarded(&abs, &text, &updated, backend).map_err(|e| format!("{rel}: {e}"))?;
-    Ok(updated)
+    write_note(&vault.join(rel), create, backend, |text| Ok(capture(text, insertion, heading, top))).map_err(|e| format!("{rel}: {e}"))
 }
 
 /// `text` with `insertion` added: under the heading named `heading`, at the

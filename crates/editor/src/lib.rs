@@ -7,6 +7,7 @@
 pub mod chord;
 pub mod complete;
 pub mod dates;
+pub mod disk;
 pub mod edit;
 pub mod find;
 pub mod import;
@@ -75,6 +76,38 @@ pub fn save_guarded(path: &Path, base: &str, contents: &str, backend: Backend) -
         _ => {}
     }
     save(path, contents, backend).map_err(|e| SaveError::Io(format!("{e:#}")))
+}
+
+/// Reads the note at `path`, turns its text into the new text with `change`,
+/// and saves that guarded against what was read, so a change made in between
+/// is never overwritten. Returns the new text; when `change` leaves the text
+/// as it was, nothing is written. With `create`, a missing note reads as
+/// empty and is created, with its folders.
+///
+/// Every write the app makes to a note that is not open, or that may be open
+/// without unsaved edits, goes through here.
+pub fn write_note(
+    path: &Path,
+    create: bool,
+    backend: Backend,
+    change: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            String::new()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("does not exist".to_owned()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let updated = change(&text)?;
+    if updated != text {
+        save_guarded(path, &text, &updated, backend).map_err(|e| e.to_string())?;
+    }
+    Ok(updated)
 }
 
 /// Writes a note to disk using the policy that suits the vault's filesystem.
@@ -180,6 +213,28 @@ pub(crate) fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_note_changes_what_it_read_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("n.md");
+        assert_eq!(write_note(&path, false, Backend::Native, |t| Ok(format!("{t}x"))), Err("does not exist".into()));
+        let nested = dir.path().join("a/b/n.md");
+        assert_eq!(write_note(&nested, true, Backend::Native, |t| Ok(format!("{t}x"))).unwrap(), "x");
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "x");
+        // A change that refuses writes nothing; one that leaves the text alone does not touch the file.
+        assert!(write_note(&nested, false, Backend::Native, |_| Err("no".into())).is_err());
+        let before = std::fs::metadata(&nested).unwrap().modified().unwrap();
+        assert_eq!(write_note(&nested, false, Backend::Native, |t| Ok(t.to_owned())).unwrap(), "x");
+        assert_eq!(std::fs::metadata(&nested).unwrap().modified().unwrap(), before);
+        // A write that lands between the read and the save is kept.
+        let result = write_note(&nested, false, Backend::Native, |t| {
+            std::fs::write(&nested, "elsewhere").unwrap();
+            Ok(format!("{t}y"))
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "elsewhere");
+    }
 
     #[test]
     fn notes_in_onedrive_are_rewritten_in_place() {

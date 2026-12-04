@@ -4,9 +4,12 @@
 //! leaving every other line of the frontmatter alone. Anything more involved,
 //! such as nested maps, block scalars or values with comments, is `Raw`: shown,
 //! never rewritten. Lines are the frontmatter's own, without `---` fences or
-//! line endings.
+//! line endings, except for [`add_entry`], [`remove_entry`] and [`set_entry`],
+//! which take the whole note's lines and return the [`Change`] the editor makes.
 
 use std::ops::Range;
+
+use crate::edit::{self, Change, Pos};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -384,6 +387,114 @@ pub fn set(lines: &[String], index: usize, value: &Value) -> Option<(Range<usize
     (replacement != lines[entry.lines.clone()]).then_some((entry.lines.clone(), replacement))
 }
 
+/// `value` with the text of its field changed by `change`: the text of a
+/// `Text`, or list item `item`. `None` when there is no such field or
+/// `change` leaves it alone.
+pub fn map_text(value: Value, item: Option<usize>, change: impl FnOnce(&str) -> Option<String>) -> Option<Value> {
+    match (value, item) {
+        (Value::Text { text, quote }, _) => change(&text).map(|text| Value::Text { text, quote }),
+        (Value::List { mut items, block }, Some(k)) if k < items.len() => {
+            items[k] = change(&items[k])?;
+            Some(Value::List { items, block })
+        }
+        _ => None,
+    }
+}
+
+/// Whether `text` is already written as one link, `[[Note]]`.
+pub fn is_linked(text: &str) -> bool {
+    let text = text.trim();
+    text.len() >= 4 && text.starts_with("[[") && text.ends_with("]]")
+}
+
+/// A name typed into a link property, written as the link Obsidian writes:
+/// `[[name]]`. `None` when it is empty or a link already.
+pub fn linked(text: &str) -> Option<String> {
+    let name = text.trim();
+    (!name.is_empty() && !is_linked(name)).then(|| format!("[[{name}]]"))
+}
+
+/// A list without its item `item` when that is empty, as Obsidian drops an
+/// item left empty. `None` when it is not empty or not there.
+pub fn without_empty_item(value: Value, item: usize) -> Option<Value> {
+    let Value::List { mut items, block } = value else { return None };
+    if !items.get(item).is_some_and(|i| i.trim().is_empty()) {
+        return None;
+    }
+    items.remove(item);
+    Some(Value::List { items, block })
+}
+
+/// A list with an empty item added at the end to type into, and its index.
+pub fn with_new_item(value: Value) -> Option<(Value, usize)> {
+    let Value::List { mut items, block } = value else { return None };
+    items.push(String::new());
+    let index = items.len() - 1;
+    Some((Value::List { items, block }, index))
+}
+
+/// The first empty list item among `entries`, as entry and item: the one to
+/// drop once the focus has left it.
+pub fn first_empty_item(entries: &[Entry]) -> Option<(usize, usize)> {
+    entries.iter().enumerate().find_map(|(entry, e)| match &e.value {
+        Value::List { items, .. } => items.iter().position(|i| i.trim().is_empty()).map(|item| (entry, item)),
+        _ => None,
+    })
+}
+
+/// The properties whose values are links to notes: typing in one suggests
+/// notes as `[[` does, and what is picked or typed is written as `[[Note]]`.
+pub fn is_link(key: &str) -> bool {
+    key.eq_ignore_ascii_case("links")
+}
+
+/// The frontmatter's own lines in a note's `lines`, between the `---`
+/// fences, or `None` when it has none. A byte-order mark may sit before the
+/// opening fence.
+pub fn frontmatter(lines: &[String]) -> Option<&[String]> {
+    if lines.first()?.trim_start_matches('\u{feff}').trim_end() != "---" {
+        return None;
+    }
+    let end = lines[1..].iter().position(|l| matches!(l.trim_end(), "---" | "..."))?;
+    Some(&lines[1..=end])
+}
+
+/// Appends an empty property called `key` to the note's frontmatter: a list
+/// for the names that hold lists in Obsidian, text otherwise. Gives the
+/// change and the new entry's index, or `None` when the name is unusable or
+/// taken, or the note has no frontmatter.
+pub fn add_entry(lines: &[String], key: &str, cursor: Pos) -> Option<(Change, usize)> {
+    if key.is_empty() || key.contains([':', '#', '[', ']', '"', '\'']) {
+        return None;
+    }
+    let inner = frontmatter(lines)?;
+    let entries = parse(inner);
+    if entries.iter().any(|e| e.key.eq_ignore_ascii_case(key)) {
+        return None;
+    }
+    let value = if matches!(key.to_lowercase().as_str(), "tags" | "aliases" | "cssclasses") || is_link(key) {
+        Value::List { items: vec![String::new()], block: false }
+    } else {
+        Value::Text { text: String::new(), quote: None }
+    };
+    let fence = inner.len() + 1;
+    Some((edit::replace_lines(lines, fence..fence, &write(key, &value), cursor), entries.len()))
+}
+
+/// Removes entry `index` of the note's frontmatter, all its lines.
+pub fn remove_entry(lines: &[String], index: usize, cursor: Pos) -> Option<Change> {
+    let entry = parse(frontmatter(lines)?).into_iter().nth(index)?;
+    // Within the note, past the opening fence.
+    Some(edit::replace_lines(lines, entry.lines.start + 1..entry.lines.end + 1, &[], cursor))
+}
+
+/// Sets entry `index` of the note's frontmatter to `value`. `None` when there
+/// is no such entry, it cannot be edited, or it already has that value.
+pub fn set_entry(lines: &[String], index: usize, value: &Value, cursor: Pos) -> Option<Change> {
+    let (range, new) = set(frontmatter(lines)?, index, value)?;
+    Some(edit::replace_lines(lines, range.start + 1..range.end + 1, &new, cursor))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,5 +597,50 @@ mod tests {
         let entries = parse(&lines);
         assert!(entries.iter().all(|e| matches!(e.value, Value::Raw(_))), "{entries:?}");
         assert!(set(&lines, 1, &text("y")).is_none());
+    }
+
+    #[test]
+    fn fields_are_edited_as_obsidian_does() {
+        let list = |items: &[&str]| Value::List { items: items.iter().map(|&i| i.to_owned()).collect(), block: false };
+        assert_eq!(linked(" Alice "), Some("[[Alice]]".into()));
+        assert_eq!(linked("[[Alice]]"), None);
+        assert_eq!(linked("  "), None);
+        assert_eq!(map_text(list(&["a", "b"]), Some(1), linked), Some(list(&["a", "[[b]]"])));
+        assert_eq!(map_text(list(&["a"]), Some(3), linked), None);
+        assert_eq!(map_text(text("x"), None, |t| Some(format!("{t}!"))), Some(text("x!")));
+        assert_eq!(without_empty_item(list(&["a", " "]), 1), Some(list(&["a"])));
+        assert_eq!(without_empty_item(list(&["a"]), 0), None);
+        assert_eq!(with_new_item(list(&["a"])), Some((list(&["a", ""]), 1)));
+        assert_eq!(with_new_item(text("a")), None);
+        let entries = parse(&fm("title: x\ntags: [a, \"\"]\n"));
+        assert_eq!(first_empty_item(&entries), Some((1, 1)));
+    }
+
+    fn note(text: &str) -> Vec<String> {
+        text.split('\n').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn entries_are_added_removed_and_set_in_the_note() {
+        let lines = note("\u{feff}---\ntitle: A\ntags: [x]\n---\nbody");
+        assert_eq!(frontmatter(&lines).unwrap().len(), 2);
+        let (c, index) = add_entry(&lines, "aliases", Pos::new(4, 2)).unwrap();
+        assert_eq!(index, 2);
+        assert_eq!(c.apply_to(&lines), note("\u{feff}---\ntitle: A\ntags: [x]\naliases: [\"\"]\n---\nbody"));
+        assert_eq!(c.head, Pos::new(5, 2));
+        assert_eq!(add_entry(&lines, "Title", Pos::new(0, 0)), None);
+        assert_eq!(add_entry(&lines, "a:b", Pos::new(0, 0)), None);
+        assert_eq!(add_entry(&lines, "links", Pos::new(0, 0)).unwrap().0.text, "links: [\"\"]\n---");
+        assert_eq!(add_entry(&note("body"), "x", Pos::new(0, 0)), None);
+
+        let c = remove_entry(&lines, 0, Pos::new(1, 3)).unwrap();
+        assert_eq!(c.apply_to(&lines), note("\u{feff}---\ntags: [x]\n---\nbody"));
+        assert_eq!(c.head, Pos::new(1, 0));
+
+        let block = Value::List { items: vec!["x".into(), "y".into()], block: true };
+        let c = set_entry(&lines, 1, &block, Pos::new(4, 0)).unwrap();
+        assert_eq!(c.apply_to(&lines), note("\u{feff}---\ntitle: A\ntags:\n  - x\n  - y\n---\nbody"));
+        assert_eq!(c.head, Pos::new(6, 0));
+        assert_eq!(set_entry(&lines, 0, &text("A"), Pos::new(0, 0)), None);
     }
 }
