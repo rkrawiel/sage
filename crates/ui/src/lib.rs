@@ -5309,28 +5309,26 @@ impl App {
             ]
         };
         let base = container(workspace).width(Fill).height(Fill).style(move |_| theme::page(t));
-        let base: Element<'_, Message> = match self.context_menu(t) {
-            Some(menu) => stack![base, menu].into(),
-            None => base.into(),
-        };
-        let base: Element<'_, Message> = match self.toast_overlay(t) {
-            Some(toast) => stack![base, toast].into(),
-            None => base,
-        };
-
+        // One stack whose first layer is always the page: wrapping the page in
+        // a stack only while a menu or toast is open would change the widget
+        // tree and throw away the sidebar's scroll position.
+        let mut layers = iced::widget::Stack::new().width(Fill).height(Fill).push(base);
+        if let Some(menu) = self.context_menu(t) {
+            layers = layers.push(menu);
+        }
+        if let Some(toast) = self.toast_overlay(t) {
+            layers = layers.push(toast);
+        }
         if self.help {
-            return stack![base, self.help_overlay(t)].into();
+            layers = layers.push(self.help_overlay(t));
+        } else if let Some(doomed) = &self.doomed {
+            layers = layers.push(self.confirm_overlay(t, doomed));
+        } else if let Some(form) = &self.task_form {
+            layers = layers.push(self.task_form_overlay(t, form));
+        } else if let Some(palette) = &self.palette {
+            layers = layers.push(self.palette_overlay(t, palette));
         }
-        if let Some(doomed) = &self.doomed {
-            return stack![base, self.confirm_overlay(t, doomed)].into();
-        }
-        if let Some(form) = &self.task_form {
-            return stack![base, self.task_form_overlay(t, form)].into();
-        }
-        match &self.palette {
-            Some(palette) => stack![base, self.palette_overlay(t, palette)].into(),
-            None => base.into(),
-        }
+        layers.into()
     }
 
     /// The menu a right click on a note, a folder or a tab opens, floating at
