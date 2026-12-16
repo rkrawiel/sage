@@ -62,7 +62,7 @@ app ─→ ui ─→ { indexer, editor, query, markdown } ─→ { db, watcher, 
 | `sage-app` | `crates/app` | The `sage` binary: argument and vault resolution, Windows error box, icon (`build.rs`) | `main.rs` → `sage_ui::run_with` |
 | `sage-ui` | `crates/ui` | iced shell: state, messages, all widgets, "Sage & Paper" theme | `lib.rs` (`App`, `Message`, `Command`) |
 | `sage-indexer` | `crates/indexer` | Sync loop: notify hints + periodic mtime reconcile → SQLite. Owns the **only** write connection | `spawn`, `IndexerHandle`, `IndexEvent` |
-| `sage-editor` | `crates/editor` | Toolkit-free buffer logic: guarded save, edits, completion, find, undo, rename + link rewrite, task write-back, recurrence, templates, Quick Add, settings, merge, shortcuts, starter vault | `save_guarded`, modules below |
+| `sage-editor` | `crates/editor` | Toolkit-free buffer logic: note types (`types`: forms, validation, vault check), guarded save, edits, completion, find, undo, rename + link rewrite, task write-back, recurrence, templates, Quick Add, settings, merge, shortcuts, starter vault | `save_guarded`, modules below |
 | `sage-query` | `crates/query` | `view` block DSL → AST → parameterized SQL over `v_*` views; `tasks` blocks over typed documents | `parse_spec`, `run`, `dsl`, `documents` |
 | `sage-markdown` | `crates/markdown` | pulldown-cmark → preview block tree with Obsidian extras (wikilinks, embeds, callouts, highlights, properties, view blocks) | `parse`, `references`, `section`, `block` |
 | `sage-db` | `crates/db` | Index location, connections, `schema.sql`, `SCHEMA_VERSION`, FTS query building | `open_writer`, `open_reader`, `index_path_for` |
@@ -87,6 +87,7 @@ app ─→ ui ─→ { indexer, editor, query, markdown } ─→ { db, watcher, 
 | `suggest.rs` | Autocomplete suggestions read from the index |
 | `tasks.rs` | Vault-wide task list panel |
 | `task_form.rs` | New-task form (`Ctrl+T` note, `Ctrl+Shift+T` line) |
+| `typed.rs` | Note types in the UI: the new-note form, type and problem lists in the palette, the vault check, type index notes |
 | `settings.rs` | Settings panel (templates folder, Quick Add entries, shortcuts, theme) |
 | `order.rs` | Hand-placed Kanban card ranks (stored next to the index, never in the vault) |
 | `store.rs` | Background writer for `session.json` and the Kanban order: atomic, newest write wins, `flush()` before exit |

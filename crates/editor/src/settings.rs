@@ -21,6 +21,9 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub startup_note: Option<String>,
     pub quick_add: Vec<QuickAdd>,
+    /// The vault's own kinds of note, each with typed fields (`crate::types`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub types: Vec<crate::types::NoteType>,
     /// Whether every note in the templates folder is also a Quick Add entry;
     /// `None`, the default, means yes.
     #[serde(skip_serializing_if = "Option::is_none")]

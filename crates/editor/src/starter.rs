@@ -23,7 +23,7 @@ pub const FOLDERS: [&str; 9] =
 pub const FIRST_NOTE: &str = "Sage tutorial/Tutorial/01 Welcome.md";
 
 /// Vault-relative paths and their text.
-pub const FILES: [(&str, &str); 50] = [
+pub const FILES: [(&str, &str); 51] = [
     (".obsidian/daily-notes.json", include_str!("../../../assets/starter-vault/.obsidian/daily-notes.json")),
     (".sage/settings.json", include_str!("../../../assets/starter-vault/.sage/settings.json")),
     ("Sage tutorial/Architecture notes.md", include_str!("../../../assets/starter-vault/Sage tutorial/Architecture notes.md")),
@@ -40,6 +40,7 @@ pub const FILES: [(&str, &str); 50] = [
     ("Sage tutorial/Docs/Pictures and attachments.md", include_str!("../../../assets/starter-vault/Sage tutorial/Docs/Pictures and attachments.md")),
     ("Sage tutorial/Docs/Preview and formatting.md", include_str!("../../../assets/starter-vault/Sage tutorial/Docs/Preview and formatting.md")),
     ("Sage tutorial/Docs/Properties.md", include_str!("../../../assets/starter-vault/Sage tutorial/Docs/Properties.md")),
+    ("Sage tutorial/Docs/Note types.md", include_str!("../../../assets/starter-vault/Sage tutorial/Docs/Note types.md")),
     ("Sage tutorial/Docs/Quick Add.md", include_str!("../../../assets/starter-vault/Sage tutorial/Docs/Quick Add.md")),
     ("Sage tutorial/Docs/Rename and move.md", include_str!("../../../assets/starter-vault/Sage tutorial/Docs/Rename and move.md")),
     ("Sage tutorial/Docs/Search everywhere.md", include_str!("../../../assets/starter-vault/Sage tutorial/Docs/Search everywhere.md")),
@@ -87,6 +88,8 @@ pub struct Written {
 /// Notes are written with [`crate::save`], so OneDrive and network folders
 /// get the in-place policy.
 pub fn create(vault: &Path, backend: Backend) -> Result<Written, String> {
+    // Whether the settings are new: types are added to those, never to a vault's own.
+    let own_settings = std::fs::symlink_metadata(crate::settings::path(vault)).is_ok();
     for folder in FOLDERS {
         std::fs::create_dir_all(vault.join(folder)).map_err(|e| format!("{folder}: {e}"))?;
     }
@@ -103,6 +106,17 @@ pub fn create(vault: &Path, backend: Backend) -> Result<Written, String> {
         }
         crate::save(&abs, text, backend).map_err(|e| format!("{rel}: {e:#}"))?;
         written.created += 1;
+    }
+    if !own_settings {
+        let mut settings = crate::settings::load(vault)?;
+        if settings.types.is_empty() {
+            crate::types::add_presets(&mut settings.types);
+            // The project folder of the PARA layout above.
+            if let Some(project) = settings.types.iter_mut().find(|t| t.named("project")) {
+                project.folder = "1. Projects".into();
+            }
+            crate::settings::store(vault, &settings, backend)?;
+        }
     }
     Ok(written)
 }
@@ -141,6 +155,14 @@ mod tests {
             chords.push(chord);
         }
         assert_eq!(chords.len(), 4);
+
+        // The note types come with the new settings, in this layout's folders, and they are sound.
+        let names: Vec<&str> = settings.types.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Person", "Company", "Meeting", "Project"]);
+        assert_eq!(crate::types::find(&settings.types, "project").unwrap().folder, "1. Projects");
+        for ty in &settings.types {
+            assert!(FOLDERS.contains(&ty.folder.as_str()) || ty.folder == "Companies", "{}: {}", ty.name, ty.folder);
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Buffer-side logic that does not depend on the UI toolkit: the save policy
 //! with its conflict guard, autocomplete context detection, find in note, task
 //! write-back with recurring tasks, templates, Quick Add, the vault's Sage
-//! settings, renames of notes and folders with link rewriting, and the
+//! settings, note types, renames of notes and folders with link rewriting, and the
 //! three-way merge.
 
 pub mod chord;
@@ -26,6 +26,7 @@ pub mod starter;
 pub mod table;
 pub mod tasks;
 pub mod template;
+pub mod types;
 pub mod undo;
 
 use anyhow::{Context, Result};

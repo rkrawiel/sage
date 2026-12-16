@@ -61,6 +61,7 @@ sort: file
 
 - [[Tags]]: inline, frontmatter and nested tags
 - [[Properties]]: frontmatter keys and querying them
+- [[Note types]]: Person, Company, Meeting and Project notes made from a form, and a check for loose ends
 - [[Rename and move]]: renames that rewrite links, with undo
 - [[Deleting notes]]: moving notes to `.trash`
 

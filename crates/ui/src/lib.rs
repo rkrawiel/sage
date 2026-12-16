@@ -19,6 +19,7 @@ mod settings;
 mod suggest;
 mod tables;
 mod task_form;
+mod typed;
 mod tasks;
 pub mod theme;
 mod timeline;
@@ -220,6 +221,11 @@ enum Message {
     SettingsNotifications(bool),
     SettingsReminderTime(String),
     TaskFormSubmit,
+    TypedEdit(usize, String),
+    TypedSubmit,
+    /// A note of a type, or a type's index note, is on disk: open it.
+    TypedNote { result: Result<String, String>, created: bool },
+    VaultChecked(Result<Vec<typed::Problem>, String>),
     /// A task note was created, to be linked in `tab`: its path and id.
     TaskNoteCreated { tab: Option<u64>, result: Result<(String, String), String> },
     /// A divider pressed, the pointer moved while dragging it to `x`, and the
@@ -501,6 +507,14 @@ enum Command {
     /// This week's review note, made if it is missing.
     WeeklyReview,
     NewTaskNote,
+    /// A note of one of the vault's types, made from a form.
+    NewTypedNote,
+    /// A type's index note: a table of its notes.
+    TypeIndex,
+    /// Lists typed notes with missing or malformed fields, misspelt types, dead links and duplicates.
+    CheckVault,
+    /// Adds the preset types (Person, Company, Meeting, Project) the vault lacks.
+    AddStarterTypes,
     QuickAdd,
     ToggleSettings,
     OpenVault,
@@ -521,7 +535,7 @@ enum Command {
 }
 
 /// The commands the palette offers, by name.
-const COMMANDS: [(&str, Command); 45] = [
+const COMMANDS: [(&str, Command); 49] = [
     ("Keyboard shortcuts", Command::Shortcuts),
     ("Save note", Command::Save),
     ("Search everywhere", Command::SearchEverywhere),
@@ -542,6 +556,10 @@ const COMMANDS: [(&str, Command); 45] = [
     ("Import email or meeting notes from the clipboard", Command::ImportEvent),
     ("Weekly review", Command::WeeklyReview),
     ("New task note", Command::NewTaskNote),
+    ("New note from a type", Command::NewTypedNote),
+    ("Open a type's index", Command::TypeIndex),
+    ("Check vault for problems", Command::CheckVault),
+    ("Add starter note types", Command::AddStarterTypes),
     ("Quick add", Command::QuickAdd),
     ("Settings", Command::ToggleSettings),
     ("Open vault folder…", Command::OpenVault),
@@ -854,6 +872,7 @@ struct App {
     pinned: Vec<String>,
     /// The new-task form, while it is open.
     task_form: Option<task_form::TaskForm>,
+    typed_form: Option<typed::TypedForm>,
     /// The Quick Add entry whose shortcut is being recorded: the next chord is it.
     recording: Option<usize>,
     /// The built-in shortcut being rebound: the next chord is its keys.
@@ -1436,6 +1455,10 @@ enum PaletteMode {
     LogEntry { project: String, source: Option<flow::Line> },
     /// The query filters the loose lines of the daily note.
     Triage(Vec<flow::Line>),
+    /// The query filters the vault's types; choosing one does `Purpose`.
+    Types(typed::Purpose),
+    /// The results of the vault check, filtered by the query.
+    Problems(Vec<typed::Problem>),
     /// What to make of a line.
     TriageAction(flow::Line),
     /// The query filters the people a line is for.
@@ -1463,6 +1486,10 @@ enum HitAction {
     QuickAdd(usize),
     /// Runs the Quick Add entry with this index with the query as its value.
     QuickAddRun(usize),
+    /// The vault's type with this index, for a new note or its index.
+    Type(usize, typed::Purpose),
+    /// A new note of the vault's type with this index, with this name.
+    TypeNamed(usize, String),
     /// A step of a workflow in `flow`.
     Flow(flow::Step),
     /// An explanation rather than a choice: Enter keeps the palette open.
@@ -1531,6 +1558,7 @@ impl App {
             reminders_caught_up: false,
             pinned: session.pinned.clone(),
             task_form: None,
+            typed_form: None,
             recording: None,
             recording_built_in: None,
             settings: sage_editor::settings::Settings::default(),
@@ -2594,6 +2622,8 @@ impl App {
                     (Some(HitAction::QuickAddRun(i)), PaletteMode::QuickAddValue(_)) => {
                         return self.run_quick_add(i, palette.query.trim().to_owned());
                     }
+                    (Some(HitAction::Type(i, purpose)), _) => return self.type_chosen(i, purpose),
+                    (Some(HitAction::TypeNamed(i, name)), _) => return self.open_typed_form(i, name),
                     (Some(HitAction::Flow(step)), mode) => return self.flow_step(step, mode, palette.query),
                     (Some(HitAction::Nothing), mode) => self.palette = Some(Palette { mode, ..palette }),
                     _ => {}
@@ -2604,6 +2634,7 @@ impl App {
                 // One thing closes per press: a confirmation, the tree menu,
                 // the palette, else the find bar, else the task list.
                 if self.task_form.take().is_some()
+                    || self.typed_form.take().is_some()
                     || self.recording.take().is_some()
                     || self.recording_built_in.take().is_some()
                     || self.doomed.take().is_some()
@@ -2673,7 +2704,12 @@ impl App {
                 }
                 return self.check_reminders();
             }
+            Message::Key(Shortcut::Tab) if self.typed_form.is_some() => return self.typed_tab(),
             Message::Key(Shortcut::Tab) => return self.task_form_tab(),
+            Message::TypedEdit(field, value) => self.typed_edit(field, value),
+            Message::TypedSubmit => return self.submit_typed_form(),
+            Message::TypedNote { result, created } => return self.on_typed_note(result, created),
+            Message::VaultChecked(result) => return self.vault_checked(result),
             Message::TaskFormTitle(title) => {
                 if let Some(form) = &mut self.task_form {
                     form.title = title;
@@ -2842,6 +2878,10 @@ impl App {
                 self.refresh_completion();
             }
             Command::NewTaskNote => return self.open_task_form(true),
+            Command::NewTypedNote => return self.start_types(typed::Purpose::New),
+            Command::TypeIndex => return self.start_types(typed::Purpose::Index),
+            Command::CheckVault => return self.check_vault(),
+            Command::AddStarterTypes => return self.add_starter_types(),
             Command::ToggleTasks => {
                 if self.tasks.take().is_some() {
                     // Toggling the list off closes the tab it was in.
@@ -5126,7 +5166,7 @@ impl App {
             }
             return;
         }
-        if let Some(hits) = self.flow_hits() {
+        if let Some(hits) = self.flow_hits().or_else(|| self.typed_hits()) {
             if let Some(palette) = &mut self.palette {
                 palette.hits = hits;
             }
@@ -5163,7 +5203,7 @@ impl App {
                 return;
             }
             PaletteMode::QuickAddValue(_) => return,
-            PaletteMode::Project(_) | PaletteMode::LogEntry { .. } | PaletteMode::Triage(_) | PaletteMode::TriageAction(_) | PaletteMode::Person(..) => return,
+            PaletteMode::Project(_) | PaletteMode::LogEntry { .. } | PaletteMode::Triage(_) | PaletteMode::TriageAction(_) | PaletteMode::Person(..) | PaletteMode::Types(_) | PaletteMode::Problems(_) => return,
             PaletteMode::Rename(from) => {
                 palette.hits = rename_hits(from, &palette.query, &self.files, self.reader.as_ref());
                 return;
@@ -5325,6 +5365,8 @@ impl App {
             layers = layers.push(self.confirm_overlay(t, doomed));
         } else if let Some(form) = &self.task_form {
             layers = layers.push(self.task_form_overlay(t, form));
+        } else if let Some(form) = &self.typed_form {
+            layers = layers.push(self.typed_form_overlay(t, form));
         } else if let Some(palette) = &self.palette {
             layers = layers.push(self.palette_overlay(t, palette));
         }
@@ -6297,6 +6339,8 @@ impl App {
             PaletteMode::Triage(_) => "Choose a line to sort".to_owned(),
             PaletteMode::TriageAction(_) => "What should this line become?".to_owned(),
             PaletteMode::Person(..) => "Choose a person".to_owned(),
+            PaletteMode::Types(_) => "Choose a type".to_owned(),
+            PaletteMode::Problems(_) => "Problems found: filter by note or text".to_owned(),
             PaletteMode::QuickAddValue(i) => match self.quick_entries().get(i) {
                 Some(QuickAdd::Capture { name, .. }) => format!("{name}: what to add"),
                 Some(entry) => format!("{}: name of the new note", entry.name()),
