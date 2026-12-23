@@ -2,7 +2,7 @@
 //! format for the note being edited, or a task document of its own. A plain
 //! list item under the cursor can become the task line in its place.
 
-use chrono::{Days, NaiveDate, NaiveTime};
+use chrono::{NaiveDate, NaiveTime};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
@@ -10,17 +10,16 @@ use std::path::Path;
 /// The folder task documents are created in.
 pub const FOLDER: &str = "Tasks";
 
-/// Reads the due date typed in the form: empty for none, `YYYY-MM-DD`,
-/// `today` or `tomorrow`. Errors are sentences for the form.
+/// Reads the due date typed in the form: empty for none, `YYYY-MM-DD`, or a
+/// natural phrase (`tomorrow`, `next monday`, `in five days`, `Dec 21`; see
+/// [`crate::dates::parse`]). Errors are sentences for the form.
 pub fn parse_due(text: &str, today: NaiveDate) -> Result<Option<String>, String> {
     let text = text.trim();
-    let day = match text.to_lowercase().as_str() {
-        "" => return Ok(None),
-        "today" => today,
-        "tomorrow" => today + Days::new(1),
-        _ => NaiveDate::parse_from_str(text, "%Y-%m-%d")
-            .map_err(|_| format!("`{text}` is not a date: use YYYY-MM-DD, today or tomorrow"))?,
-    };
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let day = crate::dates::parse(text, today)
+        .ok_or_else(|| format!("`{text}` is not a date: use YYYY-MM-DD, tomorrow, next monday, in 5 days or Dec 21"))?;
     Ok(Some(day.format("%Y-%m-%d").to_string()))
 }
 
@@ -30,17 +29,20 @@ pub fn parse_due(text: &str, today: NaiveDate) -> Result<Option<String>, String>
 /// plugin writes it inside `(@…)`: `2026-12-01 09:30` or `2026-12-01`.
 pub fn parse_reminder(text: &str, due: Option<&str>, today: NaiveDate) -> Result<Option<String>, String> {
     let words: Vec<&str> = text.split_whitespace().collect();
-    let error = || format!("`{}` is not a reminder: use 9:30, tomorrow 9:30 or YYYY-MM-DD HH:MM", text.trim());
+    let error = || format!("`{}` is not a reminder: use 9:30, tomorrow 9:30, next monday 9:30 or YYYY-MM-DD HH:MM", text.trim());
     let time = |word: &str| NaiveTime::parse_from_str(word, "%H:%M").ok();
-    let day = |word: &str| parse_due(word, today).ok().flatten().ok_or_else(error);
+    let day = |phrase: &str| parse_due(phrase, today).ok().flatten().ok_or_else(error);
     let (day, time) = match words.as_slice() {
         [] => return Ok(None),
         [word] => match time(word) {
             Some(time) => (due.map_or_else(|| today.format("%Y-%m-%d").to_string(), str::to_owned), Some(time)),
             None => (day(word)?, None),
         },
-        [on, at] => (day(on)?, Some(time(at).ok_or_else(error)?)),
-        _ => return Err(error()),
+        // A time at the end is split off, so the day may be several words (`next monday 9:30`).
+        [front @ .., last] => match time(last) {
+            Some(time) => (day(&front.join(" "))?, Some(time)),
+            None => (day(&words.join(" "))?, None),
+        },
     };
     Ok(Some(match time {
         Some(time) => format!("{day} {}", time.format("%H:%M")),
@@ -192,7 +194,10 @@ mod tests {
         assert_eq!(parse_due("  ", today), Ok(None));
         assert_eq!(parse_due("Tomorrow", today), Ok(Some("2026-11-17".into())));
         assert_eq!(parse_due("2026-11-30", today), Ok(Some("2026-11-30".into())));
-        assert!(parse_due("next week", today).unwrap_err().contains("not a date"));
+        assert_eq!(parse_due("next week", today), Ok(Some("2026-11-23".into())));
+        assert_eq!(parse_due("in five days", today), Ok(Some("2026-11-21".into())));
+        assert_eq!(parse_due("Dec 21", today), Ok(Some("2026-12-21".into())));
+        assert!(parse_due("soon", today).unwrap_err().contains("not a date"));
         assert_eq!(task_line("  Fix   voice\nbug ", Some("2026-11-30"), None).unwrap(), "- [ ] Fix voice bug #task 📅 2026-11-30");
         assert_eq!(task_line("Call", None, None).unwrap(), "- [ ] Call #task");
         assert!(task_line(" ", None, None).is_err());

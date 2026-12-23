@@ -248,8 +248,8 @@ impl App {
             text(heading).size(20).font(theme::SERIF).color(t.text),
             text(detail).size(13).color(t.text_2),
             field("Title", TITLE_INPUT, "What needs doing", &form.title, Message::TaskFormTitle),
-            field("Due", DUE_INPUT, "YYYY-MM-DD, today or tomorrow; empty for none", &form.due, Message::TaskFormDue),
-            field("Remind at", REMIND_INPUT, "9:30, tomorrow 9:30 or YYYY-MM-DD HH:MM; empty for none", &form.remind, Message::TaskFormRemind),
+            field("Due", DUE_INPUT, "tomorrow, next monday, in 5 days, Dec 21 or YYYY-MM-DD; empty for none", &form.due, Message::TaskFormDue),
+            field("Remind at", REMIND_INPUT, "9:30, tomorrow 9:30, next monday 9:30 or YYYY-MM-DD HH:MM; empty for none", &form.remind, Message::TaskFormRemind),
         ]
         .spacing(12);
         if let Some(error) = &form.error {
