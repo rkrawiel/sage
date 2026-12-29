@@ -253,7 +253,8 @@ fn section(row: &TaskRow, today: &str) -> usize {
     }
 }
 
-pub fn view(list: &TaskList, t: Tokens) -> Element<'_, Message> {
+/// The task list page. `add_hint` says how to add a task, for the empty list.
+pub fn view(list: &TaskList, add_hint: String, t: Tokens) -> Element<'_, Message> {
     let mut page = Column::new().spacing(2).padding([28, 36]).max_width(900);
     page = page.push(
         column![
@@ -276,9 +277,18 @@ pub fn view(list: &TaskList, t: Tokens) -> Element<'_, Message> {
     }
     page = page.push(container(filters).padding([10, 0]));
     if list.rows.is_empty() {
-        page = page.push(container(text("No open tasks").size(15).color(t.text_2)).padding([16, 0]));
+        page = page.push(
+            container(
+                column![
+                    text("No open tasks").size(15).color(t.text_2),
+                    text(add_hint).size(13).color(t.text_2),
+                ]
+                .spacing(4),
+            )
+            .padding([16, 0]),
+        );
     } else if !list.rows.iter().any(|r| list.filter.keeps(r, &list.today)) {
-        page = page.push(container(text("No task matches this filter").size(15).color(t.text_2)).padding([16, 0]));
+        page = page.push(container(text("No task matches this filter. Try All").size(15).color(t.text_2)).padding([16, 0]));
     }
 
     for (n, title) in SECTIONS.iter().enumerate() {

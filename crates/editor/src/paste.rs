@@ -1,4 +1,6 @@
-//! Text pasted from an email or a web page, with its links kept.
+//! Text pasted from an email or a web page, with its links kept, a table
+//! copied from a web page or a spreadsheet written as a Markdown table, and
+//! an address pasted over selected words made a link on them.
 //!
 //! A copy puts two versions on the clipboard: plain text and HTML. The plain
 //! text is what pastes, but only the HTML has the links' addresses; the plain
@@ -13,6 +15,10 @@ use std::sync::LazyLock;
 static ANCHOR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?is)<a\s+(?:[^>]*?\s)?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))[^>]*>(.*?)</a\s*>"#).unwrap()
 });
+static TABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<table[\s>].*?</table\s*>").unwrap());
+static ROW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<tr[\s>].*?</tr\s*>").unwrap());
+static CELL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<t[hd](?:\s[^>]*)?>(.*?)</t[hd]\s*>").unwrap());
+static HIDDEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<(head|style|script|title)[^>]*>.*?</(head|style|script|title)\s*>").unwrap());
 static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<[^>]*>").unwrap());
 static ENTITY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&(#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z]+);").unwrap());
 
@@ -56,6 +62,82 @@ pub fn with_links(plain: &str, html: &str) -> Option<String> {
         linked = true;
     }
     linked.then(|| out + &plain[from..])
+}
+
+/// What to paste for a clipboard with `plain` text and `html`: a table in
+/// the HTML as a Markdown table, else the plain text with its links written
+/// in (see [`with_links`]). `None` when the plain text pastes as it is.
+pub fn from_clipboard(plain: &str, html: &str) -> Option<String> {
+    table(html).or_else(|| with_links(plain, html))
+}
+
+/// An address pasted over selected words: those words as a Markdown link to
+/// it. `None` unless `selection` is words on one line and `pasted` is one web
+/// address alone, so that pasting over a selection stays a replacement
+/// everywhere else, as it is in every editor.
+pub fn link_over_selection(selection: &str, pasted: &str) -> Option<String> {
+    let url = pasted.trim();
+    let lower = url.to_ascii_lowercase();
+    let web = ["http://", "https://"].iter().any(|scheme| lower.starts_with(scheme) && url.len() > scheme.len());
+    if !web || url.contains(char::is_whitespace) {
+        return None;
+    }
+    let words = selection.trim();
+    if words.is_empty() || words.contains(['\n', '\r']) {
+        return None;
+    }
+    // Words that are an address or a link already are replaced, not nested.
+    let lower = words.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || (words.starts_with('[') && words.contains("](")) {
+        return None;
+    }
+    // Spaces around the selection stay outside the link.
+    let lead = &selection[..selection.len() - selection.trim_start().len()];
+    let trail = &selection[selection.trim_end().len()..];
+    Some(format!("{lead}{}{trail}", markdown_link(words, url)))
+}
+
+/// The one table in `html` as a Markdown table, its first row the header, or
+/// `None` when there is not exactly one table, other words stand beside it, or
+/// it has fewer than two columns, and a table is no better than the plain
+/// text. Cells keep their words on one line, with `|` escaped.
+fn table(html: &str) -> Option<String> {
+    let mut found = TABLE.find_iter(html);
+    let table = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    // Any words beside the table mean a copy of more than the table, which
+    // pastes as the plain text has it. Styles and the `<head>` show no words.
+    let outside = format!("{}{}", &html[..table.start()], &html[table.end()..]);
+    let outside = HIDDEN.replace_all(&outside, "");
+    if !decode(&TAG.replace_all(&outside, "")).trim().is_empty() {
+        return None;
+    }
+    let rows: Vec<Vec<String>> = ROW
+        .find_iter(table.as_str())
+        .map(|row| {
+            CELL.captures_iter(row.as_str())
+                .map(|c| {
+                    let text = decode(&TAG.replace_all(&c[1], " "));
+                    text.split_whitespace().collect::<Vec<_>>().join(" ").replace('|', "\\|")
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|cells| !cells.is_empty())
+        .collect();
+    let columns = rows.iter().map(Vec::len).max()?;
+    if columns < 2 {
+        return None;
+    }
+    let line = |cells: &[String]| {
+        let cells: Vec<&str> = (0..columns).map(|i| cells.get(i).map_or("", String::as_str)).collect();
+        format!("| {} |", cells.join(" | "))
+    };
+    let mut out = vec![line(&rows[0])];
+    out.push(format!("|{}|", vec![" --- "; columns].join("|")));
+    out.extend(rows[1..].iter().map(|r| line(r)));
+    Some(out.join("\n") + "\n")
 }
 
 /// The links in `html` that point at a web page or an email address, in
@@ -209,5 +291,44 @@ mod tests {
     fn character_references_in_words_are_read() {
         let html = r#"<a href="https://x.example">Tom &amp; Jerry&#39;s&nbsp;page</a>"#;
         assert_eq!(with_links("Tom & Jerry's page", html).unwrap(), "[Tom & Jerry's page](https://x.example)");
+    }
+
+    #[test]
+    fn an_address_pasted_over_words_makes_them_a_link() {
+        assert_eq!(link_over_selection("the report", "https://example.com/r").unwrap(), "[the report](https://example.com/r)");
+        assert_eq!(link_over_selection(" the report ", " https://example.com/r\r\n").unwrap(), " [the report](https://example.com/r) ");
+        assert_eq!(link_over_selection("Rust", "https://en.example.org/wiki/Rust_(language)").unwrap(), "[Rust](<https://en.example.org/wiki/Rust_(language)>)");
+        assert_eq!(link_over_selection("a [b]", "http://x.example").unwrap(), r"[a \[b\]](http://x.example)");
+        assert_eq!(link_over_selection("", "https://x.example"), None, "nothing is selected");
+        assert_eq!(link_over_selection("two\nlines", "https://x.example"), None);
+        assert_eq!(link_over_selection("words", "two words https://x.example"), None, "not an address alone");
+        assert_eq!(link_over_selection("words", "https://"), None);
+        assert_eq!(link_over_selection("words", "ftp://x.example"), None);
+        assert_eq!(link_over_selection("https://old.example", "https://x.example"), None, "an address is replaced");
+        assert_eq!(link_over_selection("[done](https://old.example)", "https://x.example"), None, "a link is replaced");
+    }
+
+    #[test]
+    fn a_copied_table_pastes_as_a_markdown_table() {
+        let html = "<html><head><style>td{color:red}</style></head><body><!--StartFragment--><table><tr><th>Name</th><th>Qty</th></tr>\
+                    <tr><td>Tea <b>bags</b></td><td>2</td></tr><tr><td>A | B</td></tr></table><!--EndFragment--></body></html>";
+        assert_eq!(
+            from_clipboard("Name\tQty\nTea bags\t2", html).unwrap(),
+            "| Name | Qty |\n| --- | --- |\n| Tea bags | 2 |\n| A \\| B |  |\n"
+        );
+    }
+
+    #[test]
+    fn a_table_is_left_alone_when_it_is_not_all_there_is() {
+        let table = "<table><tr><td>a</td><td>b</td></tr></table>";
+        assert_eq!(table_of(&format!("<p>See this:</p>{table}")), None, "words beside it");
+        assert_eq!(table_of(&format!("{table}{table}")), None, "two tables");
+        assert_eq!(table_of("<table><tr><td>a</td></tr><tr><td>b</td></tr></table>"), None, "one column");
+        assert_eq!(table_of("<table></table>"), None);
+        assert!(table_of(table).is_some());
+    }
+
+    fn table_of(html: &str) -> Option<String> {
+        table(html)
     }
 }

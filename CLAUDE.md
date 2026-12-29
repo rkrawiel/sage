@@ -88,6 +88,8 @@ app ─→ ui ─→ { indexer, editor, query, markdown } ─→ { db, watcher, 
 | `tasks.rs` | Vault-wide task list panel |
 | `task_form.rs` | New-task form (`Ctrl+T` note, `Ctrl+Shift+T` line) |
 | `typed.rs` | Note types in the UI: the new-note form, type and problem lists in the palette, the vault check, type index notes |
+| `matching.rs` | Pure: which letters of a name a query found (palette and popup highlighting), and which commands were used lately |
+| `icons.rs` | 16 px stroke icons for palette and popup rows |
 | `settings.rs` | Settings panel (templates folder, Quick Add entries, shortcuts, theme) |
 | `order.rs` | Hand-placed Kanban card ranks (stored next to the index, never in the vault) |
 | `store.rs` | Background writer for `session.json` and the Kanban order: atomic, newest write wins, `flush()` before exit |

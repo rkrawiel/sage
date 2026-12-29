@@ -90,7 +90,7 @@ fn notes(table: &Table, t: Tokens) -> Element<'_, Message> {
         );
     }
     if table.rows.is_empty() {
-        grid = grid.push(text("No notes match").size(14).color(t.text_2));
+        grid = grid.push(text("No notes match. Check the source and filters in this block").size(14).color(t.text_2));
     }
     if table.truncated {
         grid = grid.push(truncated(table.rows.len(), t));
@@ -167,7 +167,7 @@ fn task_list(tasks: &Tasks, t: Tokens) -> Element<'_, Message> {
         );
     }
     if tasks.rows.is_empty() {
-        list = list.push(text("No tasks match").size(14).color(t.text_2));
+        list = list.push(text("No tasks match. Check the filters in this block").size(14).color(t.text_2));
     }
     if tasks.truncated {
         list = list.push(truncated(tasks.rows.len(), t));
@@ -227,6 +227,11 @@ fn kanban<'a>(source: &'a str, board: &'a Board, ctx: Ctx<'a>) -> Element<'a, Me
                     .on_enter(Message::DragCard(source.to_owned(), n, i))
                     .on_exit(Message::DragCardLeave(source.to_owned(), n, i)),
             );
+        }
+        // An empty lane says what it is for, so it is not mistaken for a gap.
+        if column.cards.is_empty() {
+            let hint = if drag.is_some() { "Drop the card here" } else { "No tasks here. Drag a card in" };
+            cards = cards.push(container(text(hint).size(12).color(t.text_2)).padding([6, 2]));
         }
         cards = cards.push(gap(target(None)));
         let over = drag.is_some_and(|d| d.over == Some(n) && (d.moved || d.over != Some(d.from)));

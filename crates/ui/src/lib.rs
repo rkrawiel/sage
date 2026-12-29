@@ -8,9 +8,11 @@
 
 mod flow;
 mod highlight;
+mod icons;
 mod derived;
 mod live;
 mod live_editor;
+mod matching;
 mod notify;
 mod omni;
 mod order;
@@ -218,6 +220,11 @@ enum Message {
     TaskFormRemind(String),
     /// A system notification was shown, or why not.
     Notified(Result<(), String>),
+    /// A system notification was clicked: the reminder's task as `path`, a
+    /// tab and the line (empty for a task document), or empty for several.
+    NotificationClicked(String),
+    /// The reminder in the toast goes off again later.
+    Snooze(sage_editor::reminders::Snooze),
     SettingsNotifications(bool),
     SettingsReminderTime(String),
     TaskFormSubmit,
@@ -630,7 +637,7 @@ const EDITING: [(&str, &str); 13] = [
     ("Ctrl+Shift+Z", "redoes what was undone"),
     ("Ctrl+A", "selects all text"),
     ("Ctrl+C", "copies"),
-    ("Ctrl+V", "pastes, links from an email or web page as Markdown links and a picture as an attachment"),
+    ("Ctrl+V", "pastes as Markdown: web and email links, copied tables, an address over selected words; a picture becomes an attachment"),
     ("Ctrl+Shift+V", "pastes plain text, without links"),
     ("Ctrl+X", "cuts"),
     ("Ctrl+B", "makes the selection bold, or plain again"),
@@ -666,6 +673,15 @@ fn keys(command: Command, settings: &sage_editor::settings::Settings) -> String 
         None if command == Command::Back => "Alt+←".into(),
         None if command == Command::Forward => "Alt+→".into(),
         None => String::new(),
+    }
+}
+
+/// `label` with the keys that run `command` in brackets, as the vault has
+/// them bound, for a tooltip; just `label` when it has none.
+fn with_keys(label: &str, command: Command, settings: &sage_editor::settings::Settings) -> String {
+    match keys(command, settings) {
+        k if k.is_empty() => label.to_owned(),
+        k => format!("{label} ({k})"),
     }
 }
 
@@ -720,6 +736,8 @@ struct Session {
     tree_order: tree::Order,
     /// Notes opened lately, newest first, for the palette.
     recent: Vec<String>,
+    /// Commands run from the palette, latest first, to list those used lately first.
+    recent_commands: Vec<String>,
     /// Notes whose tabs are pinned.
     pinned: Vec<String>,
     /// The sidebar shows the note's outline instead of the tree.
@@ -768,9 +786,13 @@ struct Toast {
     undo: Option<(String, String)>,
     /// A reminder's task, `(path, line)`, which Open goes to.
     open: Option<(String, Option<u32>)>,
+    /// The reminder the toast is about, when it is one, which Snooze moves.
+    snooze: Option<sage_editor::reminders::Reminder>,
     until: Instant,
 }
 
+/// How many commands the palette remembers having run.
+const RECENT_COMMANDS: usize = 12;
 const TOAST_FOR: Duration = Duration::from_secs(6);
 /// A reminder's toast stays longer than a notice, to be read and opened.
 const REMINDER_TOAST_FOR: Duration = Duration::from_secs(30);
@@ -931,6 +953,8 @@ struct App {
     history_at: usize,
     /// Notes opened lately, newest first.
     recent: Vec<String>,
+    /// Commands run from the palette, by name, latest first.
+    recent_commands: Vec<String>,
     /// Tabs closed this session, last closed last.
     closed: Vec<String>,
     /// The sidebar shows the active note's headings instead of the tree.
@@ -1585,6 +1609,7 @@ impl App {
             history: Vec::new(),
             history_at: 0,
             recent: session.recent,
+            recent_commands: session.recent_commands,
             closed: Vec::new(),
             outline_open: session.outline,
             focus: false,
@@ -1639,6 +1664,7 @@ impl App {
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
             Subscription::run_with((self.vault.clone(), self.db_path.clone()), indexer_events),
+            Subscription::run(notification_clicks),
             iced::system::theme_changes().map(Message::SystemTheme),
             iced::event::listen_with(shortcuts),
             iced::event::listen_with(mouse_up),
@@ -2299,6 +2325,9 @@ impl App {
                 );
             }
             Message::PasteLinks(Some(text)) | Message::PasteText(Some(text)) if !text.is_empty() => {
+                // An address pasted over selected words links them, as in Obsidian and most editors.
+                let selected = self.tabs.get(self.active).and_then(|tab| tab.content.selection());
+                let text = selected.and_then(|words| sage_editor::paste::link_over_selection(&words, &text)).unwrap_or(text);
                 return self.handle(Message::Edit(text_editor::Action::Edit(Edit::Paste(Arc::new(text)))));
             }
             Message::PasteLinks(_) => return iced::clipboard::read().map(Message::PasteText),
@@ -2608,7 +2637,11 @@ impl App {
                     (Some(HitAction::OpenAt(path, line)), _) => return self.open_at(path, Some(Jump::Line(line))),
                     (Some(HitAction::Create(name)), mode) => return self.create(Some(&name), matches!(mode, PaletteMode::NewNote)),
                     (Some(HitAction::CreateFolder(folder)), _) => return self.create_folder(folder),
-                    (Some(HitAction::Run(command)), _) => return self.run(command),
+                    (Some(HitAction::Run(command)), _) => {
+                        matching::remember(&mut self.recent_commands, command_name(command), RECENT_COMMANDS);
+                        self.persist();
+                        return self.run(command);
+                    }
                     (Some(HitAction::Rename(to)), PaletteMode::Rename(from) | PaletteMode::MoveTo(from)) => {
                         return self.rename(Move { from, to, folder: false });
                     }
@@ -2722,6 +2755,18 @@ impl App {
                     form.error = None;
                 }
             }
+            Message::NotificationClicked(token) => {
+                let raise = iced::window::oldest().and_then(|id| Task::batch([iced::window::minimize(id, false), iced::window::gain_focus(id)]));
+                let open = match token.split_once('\t') {
+                    Some((path, line)) if !path.is_empty() => match line.parse::<usize>() {
+                        Ok(line) => self.handle(Message::OpenAt(path.to_owned(), line)),
+                        Err(_) => self.handle(Message::Open(path.to_owned())),
+                    },
+                    _ => Task::none(),
+                };
+                return Task::batch([raise, open]);
+            }
+            Message::Snooze(how) => return self.snooze_reminder(how),
             Message::Notified(Ok(())) => {}
             Message::Notified(Err(error)) => {
                 self.status = error;
@@ -3825,6 +3870,7 @@ impl App {
             panes: Some(self.panes),
             tree_order: self.tree_order,
             recent: self.recent.clone(),
+            recent_commands: self.recent_commands.clone(),
             pinned: self.pinned.clone(),
             outline: self.outline_open,
             zoom: Some(self.zoom),
@@ -4323,7 +4369,7 @@ impl App {
     fn notice(&mut self, message: String) {
         self.status = message.clone();
         self.status_until = Instant::now() + NOTICE_FOR;
-        self.toast = Some(Toast { text: message, undo: None, open: None, until: Instant::now() + TOAST_FOR });
+        self.toast = Some(Toast { text: message, undo: None, open: None, snooze: None, until: Instant::now() + TOAST_FOR });
     }
 
     // ---- tasks --------------------------------------------------------------
@@ -4335,6 +4381,27 @@ impl App {
             Ok(list) => self.reminders = list,
             Err(error) => self.notice(format!("Reminders were not read: {error}")),
         }
+    }
+
+    /// Puts off the reminder in the toast: its time in the note moves to
+    /// `how` from now, as the Reminder plugin's "remind me later" does, so it
+    /// goes off again by itself, also after a restart.
+    fn snooze_reminder(&mut self, how: sage_editor::reminders::Snooze) -> Task<Message> {
+        use sage_editor::reminders;
+        let Some(reminder) = self.toast.take().and_then(|t| t.snooze) else { return Task::none() };
+        let default = self.settings.reminder_time.as_deref().and_then(reminders::parse_time);
+        let default = default.unwrap_or_else(|| reminders::parse_time(reminders::DEFAULT_TIME).expect("a valid time"));
+        let new = how.target(sage_editor::now(), default);
+        let time = new.get(11..).unwrap_or_default();
+        let done = match how {
+            reminders::Snooze::Tomorrow => format!("Snoozed until tomorrow {time}"),
+            reminders::Snooze::Minutes(_) => format!("Snoozed until {time}"),
+        };
+        let reminders::Reminder { path, line, when, .. } = reminder;
+        let rel = path.clone();
+        self.write_note(&[rel.as_str()], done, None, move |vault, backend| {
+            reminders::snooze(&vault.join(&path), line, &when, &new, backend)
+        })
     }
 
     /// Tells the reminders that went off since the last look: in Sage's
@@ -4375,10 +4442,19 @@ impl App {
                 (title, body.join("; "))
             }
         };
-        let open = (hits.len() == 1).then(|| (first.path.clone(), first.line));
+        let single = (hits.len() == 1).then(|| (*first).clone());
+        let open = single.as_ref().map(|r| (r.path.clone(), r.line));
+        // What a click on the system notification does: open the task, or only raise the window.
+        let token = single.as_ref().map(|r| format!("{}\t{}", r.path, r.line.map_or(String::new(), |n| n.to_string()))).unwrap_or_default();
         self.status = format!("{title}: {body}");
         self.status_until = Instant::now() + NOTICE_FOR;
-        self.toast = Some(Toast { text: format!("{title}: {body}"), undo: None, open, until: Instant::now() + REMINDER_TOAST_FOR });
+        self.toast = Some(Toast {
+            text: format!("{title}: {body}"),
+            undo: None,
+            open,
+            snooze: single,
+            until: Instant::now() + REMINDER_TOAST_FOR,
+        });
         // Marked as told before Sage might close, so the next start does not tell it again.
         self.persist();
         if self.settings.notifications == Some(false) {
@@ -4386,7 +4462,7 @@ impl App {
         }
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || notify::show(&title, &body)).await.unwrap_or_else(|e| Err(e.to_string()))
+                tokio::task::spawn_blocking(move || notify::show(&title, &body, token)).await.unwrap_or_else(|e| Err(e.to_string()))
             },
             Message::Notified,
         )
@@ -5259,7 +5335,7 @@ impl App {
 
         let can_undo = !self.renames.is_empty();
         if let Some(filter) = palette.query.strip_prefix('>') {
-            palette.hits = command_hits(&filter.trim().to_lowercase(), &self.settings, &entries, can_undo);
+            palette.hits = command_hits(&filter.trim().to_lowercase(), &self.settings, &entries, can_undo, &self.recent_commands);
             return;
         }
 
@@ -5313,7 +5389,7 @@ impl App {
         );
         // Commands and Quick Add entries are found by name too, without `>`.
         if query.chars().count() >= 3 {
-            palette.hits.extend(command_hits(&query.to_lowercase(), &self.settings, &entries, can_undo));
+            palette.hits.extend(command_hits(&query.to_lowercase(), &self.settings, &entries, can_undo, &self.recent_commands));
         }
         if let Some(fts) = palette_fts(&query) {
             push(
@@ -5376,9 +5452,13 @@ impl App {
     /// The menu a right click on a note, a folder or a tab opens, floating at
     /// the pointer. Any click outside it closes it.
     fn context_menu(&self, t: Tokens) -> Option<Element<'_, Message>> {
-        let (_, folder) = self.menu.as_ref()?;
-        let choice = |label: &str, message: Message| -> Element<'_, Message> {
-            button(text(label.to_owned()).size(13))
+        let (menu_path, folder) = self.menu.as_ref()?;
+        // Keys are shown only where they would act on the same note: they
+        // work on the note in view.
+        let on_active = !*folder && self.tabs.get(self.active).is_some_and(|tab| tab.path == *menu_path);
+        let hint = |command: Command| if on_active { keys(command, &self.settings) } else { String::new() };
+        let choice = |label: &str, keys: String, message: Message| -> Element<'_, Message> {
+            button(row![text(label.to_owned()).size(13), space().width(Fill), text(keys).size(11).color(t.text_2)].align_y(iced::Center))
                 .width(Fill)
                 .padding([4, 10])
                 .style(move |_, status| theme::nav_button(t, false, status))
@@ -5390,29 +5470,29 @@ impl App {
         let mut count = 0;
         if let Some(i) = self.tab_menu {
             items = items
-                .push(choice("Close", Message::CloseTab(i)))
-                .push(choice("Close others", Message::CloseOtherTabs(i)))
-                .push(choice("Close tabs to the right", Message::CloseTabsRight(i)))
-                .push(choice("Close all", Message::CloseAllTabs))
+                .push(choice("Close", hint(Command::CloseActiveTab), Message::CloseTab(i)))
+                .push(choice("Close others", String::new(), Message::CloseOtherTabs(i)))
+                .push(choice("Close tabs to the right", String::new(), Message::CloseTabsRight(i)))
+                .push(choice("Close all", String::new(), Message::CloseAllTabs))
                 .push(container(hline(t)).padding([3, 0]));
             count += 5;
         }
-        items = items.push(choice("Rename or move", Message::MenuRename));
+        items = items.push(choice("Rename or move", hint(Command::RenameNote), Message::MenuRename));
         if let Some(i) = self.tab_menu {
             let pinned = self.tabs.get(i).is_some_and(|t| self.pinned.contains(&t.path));
             items = items
-                .push(choice(if pinned { "Unpin" } else { "Pin" }, Message::PinTab(i)))
-                .push(choice("Move left", Message::MoveTab(i, -1)))
-                .push(choice("Move right", Message::MoveTab(i, 1)));
+                .push(choice(if pinned { "Unpin" } else { "Pin" }, String::new(), Message::PinTab(i)))
+                .push(choice("Move left", String::new(), Message::MoveTab(i, -1)))
+                .push(choice("Move right", String::new(), Message::MoveTab(i, 1)));
             count += 3;
         }
         if self.tab_menu.is_none() {
-            items = items.push(choice("Delete", Message::MenuDelete));
+            items = items.push(choice("Delete", hint(Command::DeleteNote), Message::MenuDelete));
             count += 1;
         }
         items = items
-            .push(choice(reveal, Message::MenuReveal))
-            .push(choice(if *folder { "Copy path" } else { "Copy link" }, Message::MenuCopyLink));
+            .push(choice(reveal, String::new(), Message::MenuReveal))
+            .push(choice(if *folder { "Copy path" } else { "Copy link" }, String::new(), Message::MenuCopyLink));
         count += 3;
 
         // Kept inside the window: the menu opens up or to the left where it
@@ -5445,15 +5525,15 @@ impl App {
                 row![
                     text(vault.into_owned()).size(18).font(theme::SERIF).color(t.text).wrapping(text::Wrapping::None),
                     space().width(Fill),
-                    header_button("+", "Quick add (Ctrl+Shift+N)", Message::Key(Shortcut::Command(Command::QuickAdd)), t),
+                    header_button("+", with_keys("Quick add", Command::QuickAdd, &self.settings), Message::Key(Shortcut::Command(Command::QuickAdd)), t),
                     header_button(
                         if self.outline_open { "▤" } else { "≡" },
-                        if self.outline_open { "Show folders (Ctrl+Shift+O)" } else { "Show outline (Ctrl+Shift+O)" },
+                        with_keys(if self.outline_open { "Show folders" } else { "Show outline" }, Command::ToggleOutline, &self.settings),
                         Message::Key(Shortcut::Command(Command::ToggleOutline)),
                         t
                     ),
-                    header_button("✓", "Tasks", Message::Key(Shortcut::Command(Command::ToggleTasks)), t),
-                    header_button("⚙", "Settings", Message::ToggleSettings, t),
+                    header_button("✓", "Tasks".to_owned(), Message::Key(Shortcut::Command(Command::ToggleTasks)), t),
+                    header_button("⚙", with_keys("Settings", Command::ToggleSettings, &self.settings), Message::ToggleSettings, t),
                 ]
                 .spacing(2)
                 .align_y(iced::Center),
@@ -5476,6 +5556,7 @@ impl App {
                 self.tree_order_menu,
                 // A lookup per folder, nothing made: this runs on every frame.
                 self.tree_folders.iter().any(|f| self.expanded.contains(f)),
+                with_keys("New note", Command::NewNote, &self.settings),
                 t
             ))
             .padding(iced::Padding { bottom: 6.0, ..iced::Padding::ZERO }),
@@ -5504,7 +5585,7 @@ impl App {
             return quiet("Open a note to see its headings");
         };
         if tab.outline.is_empty() {
-            return quiet("This note has no headings");
+            return quiet("This note has no headings. Start a line with # to add one");
         }
         let top = tab.outline.iter().map(|h| h.0).min().unwrap_or(1);
         let line = tab.content.cursor().position.line;
@@ -5557,7 +5638,12 @@ impl App {
             return column![self.tab_bar(t), hline(t), settings::view(ctx)].width(Fill).into();
         }
         if let Some(list) = &self.tasks {
-            return column![self.tab_bar(t), hline(t), tasks::view(list, t)].width(Fill).into();
+            let add_hint = format!(
+                "Add one with {} in the open note, or {} for a note of its own",
+                keys(Command::NewInlineTask, &self.settings),
+                keys(Command::NewTaskNote, &self.settings)
+            );
+            return column![self.tab_bar(t), hline(t), tasks::view(list, add_hint, t)].width(Fill).into();
         }
         let Some(tab) = self.tabs.get(self.active) else {
             let action = |label: &'static str, message: Message| {
@@ -5603,14 +5689,23 @@ impl App {
                 start
                     .push(text("Recent").size(12).font(theme::SANS_BOLD).color(t.text_2))
                     .push(recent)
-                    .push(text("Ctrl+P finds or creates a note · F1 lists every shortcut").size(13).color(t.text_2)),
+                    .push(
+                        text(format!(
+                            "{} finds or creates a note, {} searches everything, {} lists every shortcut",
+                            keys(Command::TogglePalette, &self.settings),
+                            keys(Command::SearchEverywhere, &self.settings),
+                            keys(Command::Shortcuts, &self.settings)
+                        ))
+                        .size(13)
+                        .color(t.text_2),
+                    ),
             )
             .center(Fill)
             .into();
         };
         if tab.path.is_empty() {
-            let action = |label: &'static str, message: Message| {
-                button(text(label).size(15))
+            let action = |label: &str, message: Message| {
+                button(text(label.to_owned()).size(15))
                     .padding([10, 22])
                     .style(move |_, status| theme::nav_button(t, false, status))
                     .on_press(message)
@@ -5622,8 +5717,8 @@ impl App {
                     column![
                         text("New tab").size(26).font(theme::SERIF).color(t.text),
                         row![
-                            action("New note  Ctrl+N", Message::Run(Command::NewNote)),
-                            action("Open file  Ctrl+O", Message::Run(Command::OpenNote)),
+                            action(&format!("New note  {}", keys(Command::NewNote, &self.settings)), Message::Run(Command::NewNote)),
+                            action(&format!("Open file  {}", keys(Command::OpenNote, &self.settings)), Message::Run(Command::OpenNote)),
                         ]
                         .spacing(12),
                     ]
@@ -5713,7 +5808,7 @@ impl App {
                 .iter()
                 .map(|i| {
                     let element = if props.as_ref() == Some(&i.lines) {
-                        let popup = pending.map(|c| (c.entry, suggestion_list(t, c.ctx.kind, &c.items, c.selected, Message::PropertyPick)));
+                        let popup = pending.map(|c| (c.entry, suggestion_list(t, c.ctx.kind, &c.ctx.query, &c.items, c.selected, Message::PropertyPick)));
                         let types = sage_editor::properties::parse(&inner)
                             .into_iter()
                             .map(|e| {
@@ -5805,7 +5900,7 @@ impl App {
         // The note's name above the page, in every view mode, with where it
         // lives and the way to switch how it is shown.
         let folder = tab.path.rsplit_once('/').map(|(f, _)| f.replace('/', "  ›  ")).unwrap_or_default();
-        let mode_button = |label: &'static str, hint: &'static str, mode: ViewMode| -> Element<'_, Message> {
+        let mode_button = |label: &'static str, hint: String, mode: ViewMode| -> Element<'_, Message> {
             let on = self.view_mode == mode;
             iced::widget::tooltip(
                 button(text(label).size(12))
@@ -5818,10 +5913,10 @@ impl App {
             .into()
         };
         let modes = row![
-            mode_button("Source", "Markdown source", ViewMode::Source),
-            mode_button("Split", "Source and preview side by side", ViewMode::Split),
-            mode_button("Preview", "Rendered note", ViewMode::Preview),
-            mode_button("Live", "Formatted as you type", ViewMode::Live),
+            mode_button("Source", with_keys("Markdown source", Command::View(ViewMode::Source), &self.settings), ViewMode::Source),
+            mode_button("Split", with_keys("Source and preview side by side", Command::View(ViewMode::Split), &self.settings), ViewMode::Split),
+            mode_button("Preview", with_keys("Rendered note", Command::View(ViewMode::Preview), &self.settings), ViewMode::Preview),
+            mode_button("Live", with_keys("Formatted as you type", Command::ToggleLive, &self.settings), ViewMode::Live),
         ]
         .spacing(2);
         let heading: Element<'_, Message> = container(
@@ -5874,7 +5969,7 @@ impl App {
     /// note scrolls; a fixed anchor is always correct. Live preview knows its
     /// caret and puts the same list under it.
     fn completion_popup<'a>(&'a self, t: Tokens, completion: &'a Completion) -> Element<'a, Message> {
-        suggestion_list(t, completion.ctx.kind, &completion.items, completion.selected, Message::CompletePick)
+        suggestion_list(t, completion.ctx.kind, &completion.ctx.query, &completion.items, completion.selected, Message::CompletePick)
     }
 
     /// A merge waiting for choices, in place of the editor: each section both
@@ -6187,6 +6282,12 @@ impl App {
             };
             line = line.push(small("Open", open));
         }
+        if toast.snooze.is_some() {
+            line = line
+                .push(small("10 min", Message::Snooze(sage_editor::reminders::Snooze::Minutes(10))))
+                .push(small("1 hour", Message::Snooze(sage_editor::reminders::Snooze::Minutes(60))))
+                .push(small("Tomorrow", Message::Snooze(sage_editor::reminders::Snooze::Tomorrow)));
+        }
         line = line.push(small("×", Message::DismissToast));
         let card = container(line).padding([8, 12]).max_width(560).style(move |_| theme::panel(t));
         Some(container(card).width(Fill).height(Fill).align_right(Fill).align_bottom(Fill).padding([40, 16]).into())
@@ -6303,6 +6404,12 @@ impl App {
 
     fn palette_overlay<'a>(&'a self, t: Tokens, palette: &'a Palette) -> Element<'a, Message> {
         let mut results = Column::new().spacing(1);
+        // The letters the query found are marked where it searches names, not
+        // where it is a new name or a path.
+        let marked = match palette.mode {
+            PaletteMode::Search | PaletteMode::Everywhere(_) | PaletteMode::QuickAdd => palette.query.trim_start_matches('>').trim(),
+            _ => "",
+        };
         for (i, hit) in palette.hits.iter().enumerate() {
             let selected = i == palette.selected;
             let message = Message::PaletteClick(i);
@@ -6310,7 +6417,11 @@ impl App {
                 button(
                     row![
                         container(space()).width(2).height(20).style(move |_| theme::accent_rule(t, selected)),
-                        text(&hit.label).size(15).wrapping(text::Wrapping::None),
+                        match hit_icon(hit) {
+                            Some(bytes) => icons::glyph(bytes, t),
+                            None => space().width(16).into(),
+                        },
+                        highlighted(&hit.label, marked, 15, t),
                         space().width(Fill),
                         text(&hit.detail).size(12).color(t.text_2).wrapping(text::Wrapping::None),
                     ]
@@ -6325,7 +6436,7 @@ impl App {
         }
 
         let placeholder = match palette.mode {
-            PaletteMode::Search => "Find a note or a command".to_owned(),
+            PaletteMode::Search => "Find a note, or type > for commands".to_owned(),
             PaletteMode::Rename(_) => "New name, with folders to move the note".to_owned(),
             PaletteMode::MoveTo(_) => "Move the note to a folder".to_owned(),
             PaletteMode::RenameFolder(_) => "New name or path for the folder".to_owned(),
@@ -6386,7 +6497,7 @@ fn vline<'a>(t: Tokens) -> Element<'a, Message> {
 }
 
 /// A small button beside the vault's name, with its meaning in a tooltip.
-fn header_button<'a>(label: &'a str, tip: &'a str, message: Message, t: Tokens) -> Element<'a, Message> {
+fn header_button<'a>(label: &'a str, tip: String, message: Message, t: Tokens) -> Element<'a, Message> {
     iced::widget::tooltip(
         button(text(label).size(16).color(t.text_2))
             .padding([2, 8])
@@ -6539,13 +6650,14 @@ fn clipboard_picture() -> Result<Option<Vec<u8>>, String> {
 }
 
 /// The clipboard's plain text with the links from its HTML version written
-/// in as Markdown links, or `None` when it has no HTML or no link in it could
-/// be placed, and iced's own read of the plain text pastes instead.
+/// in as Markdown links, or its HTML table as a Markdown table, or `None` when
+/// it has no HTML or nothing in it could be placed, and iced's own read of the
+/// plain text pastes instead.
 fn clipboard_links() -> Option<String> {
     let mut clipboard = arboard::Clipboard::new().ok()?;
     let html = clipboard.get().html().ok()?;
     let plain = clipboard.get_text().ok()?;
-    sage_editor::paste::with_links(&plain, &html)
+    sage_editor::paste::from_clipboard(&plain, &html)
 }
 
 fn line_count(text: &str) -> usize {
@@ -6709,11 +6821,17 @@ fn folder_hits(from: &str, query: &str, files: &[FileRow]) -> Vec<Hit> {
 }
 
 /// Commands and Quick Add entries whose name contains `filter`, in lowercase.
-fn command_hits(filter: &str, settings: &sage_editor::settings::Settings, entries: &[QuickAdd], can_undo: bool) -> Vec<Hit> {
-    let commands = COMMANDS
+/// The commands come with those that start with it first and then those run
+/// lately, so what is used every day is at the top.
+fn command_hits(filter: &str, settings: &sage_editor::settings::Settings, entries: &[QuickAdd], can_undo: bool, recent: &[String]) -> Vec<Hit> {
+    let mut named: Vec<&(&str, Command)> = COMMANDS
         .iter()
         .filter(|(name, ..)| name.to_lowercase().contains(filter))
         .filter(|(.., command)| can_undo || *command != Command::UndoRename)
+        .collect();
+    named.sort_by_key(|(name, _)| (!name.to_lowercase().starts_with(filter), matching::recency(name, recent)));
+    let commands = named
+        .into_iter()
         .map(|&(name, command)| Hit { label: name.into(), detail: keys(command, settings), action: HitAction::Run(command) });
     let entries = entries
         .iter()
@@ -6823,10 +6941,61 @@ fn template_hits(config: &TemplateConfig, query: &str, files: &[FileRow]) -> Vec
         .collect()
 }
 
+/// The icon that shows what a palette row does; none for an explanation.
+fn hit_icon(hit: &Hit) -> Option<&'static [u8]> {
+    Some(match &hit.action {
+        HitAction::Open(_) if hit.detail.starts_with("opened lately") => icons::CLOCK,
+        HitAction::Open(_) | HitAction::OpenAt(..) | HitAction::InsertTemplate(_) => icons::NOTE,
+        HitAction::Create(_) => icons::NOTE_PLUS,
+        HitAction::CreateFolder(_) => icons::FOLDER_PLUS,
+        HitAction::Run(_) => icons::COMMAND,
+        HitAction::Rename(_) | HitAction::RenameFolder(_) | HitAction::Flow(_) => icons::ARROW,
+        HitAction::QuickAdd(_) | HitAction::QuickAddRun(_) => icons::BOLT,
+        HitAction::Type(..) | HitAction::TypeNamed(..) => icons::TYPE,
+        HitAction::Nothing => return None,
+    })
+}
+
+/// `label` with the letters `query` found in bold and the accent colour.
+fn highlighted<'a>(label: &'a str, query: &str, size: u32, t: Tokens) -> Element<'a, Message> {
+    let found = matching::ranges(label, query);
+    if found.is_empty() {
+        return text(label).size(size).wrapping(text::Wrapping::None).into();
+    }
+    let mut spans: Vec<iced::widget::text::Span<'a, (), iced::Font>> = Vec::new();
+    let mut from = 0;
+    for range in found {
+        if range.start > from {
+            spans.push(iced::widget::span(&label[from..range.start]));
+        }
+        spans.push(iced::widget::span(&label[range.clone()]).font(theme::SANS_BOLD).color(t.accent));
+        from = range.end;
+    }
+    if from < label.len() {
+        spans.push(iced::widget::span(&label[from..]));
+    }
+    iced::widget::rich_text(spans).size(size).font(theme::SANS).wrapping(text::Wrapping::None).into()
+}
+
+/// The icon for a suggestion in the popup for `kind`.
+fn suggestion_icon(kind: complete::Kind, item: &Suggestion) -> &'static [u8] {
+    match kind {
+        _ if item.date => icons::CALENDAR,
+        complete::Kind::Link => icons::NOTE,
+        complete::Kind::Embed => icons::IMAGE,
+        complete::Kind::Tag => icons::HASH,
+        complete::Kind::Path => icons::FOLDER,
+        complete::Kind::Person => icons::PERSON,
+        complete::Kind::Date => icons::CALENDAR,
+    }
+}
+
 /// The suggestions as a list in a panel; `pick` makes the message for a row.
+/// The letters of `query` that each label has are marked.
 fn suggestion_list<'a>(
     t: Tokens,
     kind: complete::Kind,
+    query: &str,
     items: &'a [Suggestion],
     selected: usize,
     pick: fn(usize) -> Message,
@@ -6846,7 +7015,8 @@ fn suggestion_list<'a>(
             button(
                 row![
                     container(space()).width(2).height(18).style(move |_| theme::accent_rule(t, current)),
-                    text(&item.label).size(14).wrapping(text::Wrapping::None),
+                    icons::glyph(suggestion_icon(kind, item), t),
+                    highlighted(&item.label, query, 14, t),
                     space().width(Fill),
                     text(&item.detail).size(12).color(t.text_2).wrapping(text::Wrapping::None),
                 ]
@@ -7012,6 +7182,20 @@ fn indexer_events(key: &(PathBuf, PathBuf)) -> impl Stream<Item = Message> + use
         let _ = output.send(Message::IndexerReady(IndexerLink(handle.clone()))).await;
         while let Some(event) = rx.next().await {
             if output.send(Message::Index(event)).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+/// Clicks on system notifications, which come from threads outside the
+/// runtime, so they cross over on an unbounded channel as indexer events do.
+fn notification_clicks() -> impl Stream<Item = Message> {
+    iced::stream::channel(16, async move |mut output| {
+        let (tx, mut rx) = iced::futures::channel::mpsc::unbounded();
+        notify::listen(tx);
+        while let Some(token) = rx.next().await {
+            if output.send(Message::NotificationClicked(token)).await.is_err() {
                 break;
             }
         }

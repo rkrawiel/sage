@@ -119,10 +119,10 @@ fn child<'n, 'a>(node: &'n mut Node<'a>, part: &'a str) -> &'n mut (&'a str, Nod
 }
 
 /// The buttons above the tree, and the order choices while they are open.
-pub fn toolbar<'a>(order: Order, choosing: bool, any_expanded: bool, t: Tokens) -> Element<'a, Message> {
+pub fn toolbar<'a>(order: Order, choosing: bool, any_expanded: bool, new_note_tip: String, t: Tokens) -> Element<'a, Message> {
     let (fold_icon, fold_tip) = if any_expanded { (COLLAPSE, "Collapse all") } else { (EXPAND, "Expand all") };
     let buttons = row![
-        icon_button(NEW_NOTE, "New note (Ctrl+N)", Message::TreeNewNote, false, t),
+        icon_button(NEW_NOTE, new_note_tip, Message::TreeNewNote, false, t),
         icon_button(NEW_FOLDER, "New folder", Message::TreeNewFolder, false, t),
         space().width(Fill),
         icon_button(SORT, "Change sort order", Message::TreeOrderMenu, choosing, t),
@@ -149,14 +149,14 @@ pub fn toolbar<'a>(order: Order, choosing: bool, any_expanded: bool, t: Tokens) 
     column![buttons, container(Column::with_children(choices).spacing(1)).padding([4, 0])].padding([0, 8]).into()
 }
 
-fn icon_button<'a>(icon: &'static [u8], tip: &'a str, message: Message, active: bool, t: Tokens) -> Element<'a, Message> {
+fn icon_button<'a>(icon: &'static [u8], tip: impl Into<String>, message: Message, active: bool, t: Tokens) -> Element<'a, Message> {
     let glyph = svg(svg::Handle::from_memory(icon))
         .width(16)
         .height(16)
         .style(move |_, _| svg::Style { color: Some(t.text_2) });
     tooltip(
         button(glyph).padding(5).style(move |_, status| theme::nav_button(t, active, status)).on_press(message),
-        container(text(tip).size(12)).padding([4, 8]).style(move |_| theme::panel(t)),
+        container(text(tip.into()).size(12)).padding([4, 8]).style(move |_| theme::panel(t)),
         tooltip::Position::Bottom,
     )
     .into()
